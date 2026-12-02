@@ -1,15 +1,16 @@
 """Top layer: one-line trading helpers. Quantities are UNITS, not lots."""
 from __future__ import annotations
 
+import asyncio
 from typing import Any, Dict, List, NamedTuple, Optional, Union
 
 import grpc
 
 from .. import ctrader_pb2 as pb
-from .errors import ApiException, TradeOutcomeUnknown
+from .errors import ApiException, TradeOutcomeUnknown, account_closed
 from .values import Number, TradeCommand, need_id, positive, to_decimal
-from .ctrader_account import CTraderAccount, _on_connection, _request_id
-from .ctrader_service import TradeResult, CTraderService
+from .ctrader_account import CTraderAccount, _cancels, _on_connection, _request_id
+from .ctrader_service import _FINAL, TradeResult, CTraderService
 
 
 class _All:
@@ -24,7 +25,7 @@ ALL = _All()
 class CloseResult(NamedTuple):
     """What ``close_all`` did with one position.
 
-    ``sent`` is False when the position was not attempted. ``command`` is the answer, ``error`` the exception; both are None when not attempted.
+    ``sent`` is False when nothing was sent for the position. ``command`` is the answer, ``error`` the exception; both are None when not attempted.
     """
 
     position_id: str
@@ -147,13 +148,17 @@ class CTraderSugar:
 
         A refused close does not stop the others. After an unknown outcome nothing more is sent: the remaining results have ``sent`` False.
         Nothing raised by a close is lost: look at ``command`` and ``error`` of every result.
-        When you stop the task (Ctrl+C, a time limit, ``task.cancel()``), :class:`TradeOutcomeUnknown` is raised instead, with the results so far in ``results``.
+        When you stop the task (Ctrl+C, a time limit, ``task.cancel()``) and the result of any close is not known, :class:`TradeOutcomeUnknown` is raised instead,
+        with the results so far in ``results``. A plain ``CancelledError`` means: every close that was sent has a final answer.
         """
         results: List[CloseResult] = []
+        before = _cancels()  # a task that was stopped earlier may still close positions while it cleans up
         stopped = False
-        stop: Optional[TradeOutcomeUnknown] = None
+        stop: Optional[BaseException] = None
         for position in await self.service.positions(symbol, connection_id=connection_id):
             request_id = _request_id("")
+            if not stopped and _cancels() > before:  # Ctrl+C while this code runs
+                stopped, stop = True, asyncio.CancelledError("this task was asked to stop")
             if stopped:
                 results.append(CloseResult(position.id, request_id, False, None, None))
                 continue
@@ -162,18 +167,29 @@ class CTraderSugar:
                 results.append(CloseResult(position.id, request_id, True, command, None))
                 stopped = command.state == pb.EXECUTION_UNKNOWN
             except ApiException as error:
-                results.append(CloseResult(position.id, request_id, error.code != "POSITION_QUANTITY_UNAVAILABLE", None, error))
-                stopped = isinstance(error, TradeOutcomeUnknown)
-                if isinstance(error, TradeOutcomeUnknown) and error.stopped:
+                results.append(CloseResult(position.id, request_id, error.code not in ("POSITION_QUANTITY_UNAVAILABLE", "ACCOUNT_CLOSED"), None, error))
+                stopped = isinstance(error, TradeOutcomeUnknown) or error.code == "ACCOUNT_CLOSED"
+                if error.code == "ACCOUNT_CLOSED" or isinstance(error, TradeOutcomeUnknown) and error.stopped:
                     stop = error
+            except asyncio.CancelledError as error:  # before it was sent
+                results.append(CloseResult(position.id, request_id, False, None, None))
+                stopped, stop = True, error
             except Exception as error:  # whatever it is, the earlier results must not be lost
                 failure = ApiException("INTERNAL", f"{type(error).__name__}: {error}", grpc.StatusCode.INTERNAL, client_request_id=request_id)
                 results.append(CloseResult(position.id, request_id, False, None, failure))
                 stopped = True
-        if stop is not None:
+        unclear = [r for r in results if r.sent and (r.command.state not in _FINAL if r.command is not None else isinstance(r.error, TradeOutcomeUnknown))]
+        if stop is None and unclear and (_cancels() > before or self.service.account._closed):
+            stop = asyncio.CancelledError("this task was asked to stop") if _cancels() > before else account_closed()
+        if stop is None:
+            return results
+        if unclear and not isinstance(stop, TradeOutcomeUnknown):
+            stop = TradeOutcomeUnknown("PositionClose", unclear[-1].client_request_id, str(connection_id), grpc.StatusCode.CANCELLED, stop)
+        if isinstance(stop, TradeOutcomeUnknown):
             stop.results = results
-            raise stop
-        return results
+        elif isinstance(stop, ApiException) and any(r.sent for r in results):
+            return results  # the account object was closed; every close that was sent has a final answer
+        raise stop
 
     async def _close_whole(self, position: pb.Position, request_id: str, connection_id: str) -> TradeCommand:
         size = to_decimal(position.quantity)

@@ -137,6 +137,7 @@ class CTraderAccount:
         self._closed = False
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._open_streams: Set[Any] = set()
+        self._open_calls: Set[Any] = set()
         self._lives: Dict[str, int] = {}
         self._lists: Dict[str, int] = {}
         self._account_of: Dict[str, str] = {}
@@ -188,11 +189,17 @@ class CTraderAccount:
         self._closed = True
         for call in list(self._open_streams):  # older grpcio versions leave open streams waiting
             call.cancel()
+        if self._open_calls and self._loop is asyncio.get_running_loop():
+            for call in list(self._open_calls):
+                _end_call(call)  # channel.close() would abandon them, see _finish_call
+            until = time.monotonic() + 1.0
+            while self._open_calls and time.monotonic() < until:
+                await asyncio.sleep(0.01)
         if self._channel is not None:
             channel, self._channel = self._channel, None
             if self._loop is asyncio.get_running_loop():  # the channel of another loop cannot be closed from here
                 await channel.close()
-                await asyncio.sleep(0.02)  # gRPC delivers its last events before the caller may close the event loop
+                await _last_events()
 
     @property
     def is_trial(self) -> bool:
@@ -666,6 +673,7 @@ class CTraderAccount:
             self._connecting.clear()
             self._channel = self._stubs = None  # the earlier loop is gone (a second asyncio.run): a new channel in this one
             self._open_streams.clear()
+            self._open_calls.clear()
             self._switching.clear()
         if self._channel is None:
             # Made here, not in __init__, so that it belongs to the event loop that uses it.
@@ -690,8 +698,7 @@ class CTraderAccount:
         await self._check(connection_id)
         try:
             limit = self.call_timeout if timeout is None else min(timeout, self.call_timeout)
-            async with asyncio.timeout(limit + _GRACE):
-                return _answered(await method(request, metadata=self._metadata(connection_id), timeout=limit))
+            return _answered(await self._finish_call(method(request, metadata=self._metadata(connection_id), timeout=limit), limit))
         except TimeoutError as error:
             raise ApiException("DEADLINE_EXCEEDED", "gRPC did not end the call in time", grpc.StatusCode.DEADLINE_EXCEEDED, connection_id=str(connection_id)) from error
         except grpc.aio.AioRpcError as error:
@@ -700,10 +707,42 @@ class CTraderAccount:
             raise
         except asyncio.CancelledError as error:
             # close() cancels open calls. That must not look as if the caller's own task had been cancelled.
-            cancelling = getattr(asyncio.current_task(), "cancelling", None)  # Python 3.11 and newer
-            if self._closed and not (cancelling and cancelling()):
+            if self._closed and not _cancels():
                 raise account_closed() from error
             raise
+
+    async def _finish_call(self, call: Any, limit: float) -> Any:
+        """Waits for the answer. When the caller stops, gRPC is told to end the call, and it may finish that first (normally some milliseconds).
+
+        An abandoned call would deliver its last event to an event loop that may be closed by then. The background thread of gRPC dies of that,
+        and the program hangs when it ends.
+        """
+        async def wait_for_it() -> Any:
+            return await call
+
+        waiting = asyncio.ensure_future(wait_for_it())
+        self._open_calls.add(call)
+        try:
+            async with asyncio.timeout(limit + _GRACE):
+                return await asyncio.shield(waiting)
+        except (asyncio.CancelledError, TimeoutError) as error:
+            stop: BaseException = error
+            if not waiting.done():
+                _end_call(call)
+                try:
+                    await asyncio.wait((waiting,), timeout=1.0)
+                except asyncio.CancelledError as again:
+                    stop = again
+                waiting.cancel()
+            try:
+                await asyncio.sleep(0.02)
+            except asyncio.CancelledError as again:
+                stop = again
+            raise stop
+        finally:
+            self._open_calls.discard(call)
+            if waiting.done() and not waiting.cancelled():
+                waiting.exception()  # seen: no "never retrieved" warning
 
     async def _once(self, method: Any, request: Any, connection_id: str, timeout: Optional[float] = None) -> Any:
         try:
@@ -733,8 +772,7 @@ class CTraderAccount:
         except ApiException as error:  # nothing was sent
             error.client_request_id = request_id
             raise
-        cancelling = getattr(asyncio.current_task(), "cancelling", None)  # Python 3.11 and newer
-        if operation == "OrderSend" and cancelling and cancelling():
+        if operation == "OrderSend" and _cancels():
             # The program asked this task to stop, and something swallowed it. A stopped program opens nothing new.
             raise asyncio.CancelledError("this task was asked to stop: no new order is sent")
         self._open()
@@ -745,8 +783,7 @@ class CTraderAccount:
         call = method(copy, metadata=self._metadata(connection_id), timeout=limit)
         # From here on the request may be on its way. Whatever goes wrong, it is never sent again.
         try:
-            async with asyncio.timeout(limit + _GRACE):
-                command = _answered(await call)
+            command = _answered(await self._finish_call(call, limit))
         except grpc.aio.AioRpcError as error:
             if is_refusal(error):
                 if reason_of(error.details() or "") == "TERMINAL_INSTANCE_NOT_FOUND" and connection_id not in self._unclear:
@@ -779,6 +816,23 @@ class CTraderAccount:
             call.cancel()
 
         return EventStream(_Feed(name, subscribe, leave, lambda: self._closed, on_reconnect, lambda: self._stream_silence_timeout))
+
+
+def _end_call(call: Any) -> None:
+    """Ends a call without abandoning what gRPC still has to deliver for it. (``cancel`` of a unary call does abandon it.)"""
+    end = getattr(call, "_cancel", None)
+    if end is not None:
+        end("stopped by the caller")
+    elif hasattr(call, "cancel"):
+        call.cancel()
+
+
+async def _last_events() -> None:
+    """Lets gRPC deliver its last events before the caller may close the event loop, at most 1 second. Its background thread would die otherwise."""
+    until = time.monotonic() + 1.0
+    await asyncio.sleep(0.02)
+    while time.monotonic() < until and any("_handle_status_once_received" in getattr(t.get_coro(), "__qualname__", "") for t in asyncio.all_tasks()):
+        await asyncio.sleep(0.02)
 
 
 _seen_alive = False
@@ -886,6 +940,12 @@ async def _finish(work: Callable[[], Coroutine[Any, Any, Any]]) -> Any:
             task.exception()  # seen: no "never retrieved" warning
         raise asyncio.CancelledError()
     return task.result()
+
+
+def _cancels() -> int:
+    """How often this task was asked to stop."""
+    cancelling = getattr(asyncio.current_task(), "cancelling", None)
+    return cancelling() if cancelling else 0
 
 
 def _answered(reply: Any) -> Any:

@@ -35,6 +35,7 @@ else:
 
 `close_all` returns a list of `CloseResult`: position id, request id, whether it was sent, the command or the error.
 A refused close does not stop the others. After an unknown outcome nothing more is sent, and the rest has `sent` False.
-When you stop the task meanwhile, `TradeOutcomeUnknown` is raised and its `results` holds the list so far.
+When you stop the task meanwhile and the result of any close is not known yet (also after an answer like `SUBMITTED`), `TradeOutcomeUnknown` is raised and its
+`results` holds the list so far. A plain `CancelledError` means that every close that was sent has a final answer.
 
 cTrader does not accept a stop loss or take profit on a market order. Open the position, then call `protect`.

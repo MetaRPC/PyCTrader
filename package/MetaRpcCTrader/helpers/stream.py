@@ -18,6 +18,9 @@ _LOG = logging.getLogger("MetaRpcCTrader")
 ReconnectCallback = Callable[[str, ApiException], Any]
 
 
+_CATCH_UP = 0.5  # seconds at most
+
+
 class _Feed:
     """The part that reads. It does not refer to the EventStream, so that a forgotten EventStream can end it."""
 
@@ -109,7 +112,8 @@ class _Feed:
                 self.leave(call)
                 if reading is not None:
                     # The call is cancelled, so this is quick. Without it gRPC would deliver its last event to a loop that may be closed by then.
-                    await asyncio.wait((reading,), timeout=1.0)
+                    await asyncio.wait((reading,), timeout=10.0)
+                    await asyncio.sleep(0.02)
                     if not reading.cancel() and not reading.cancelled():
                         reading.exception()  # seen: no "never retrieved" warning
                 reading = call = None
@@ -177,10 +181,10 @@ class EventStream:
 
     async def _catch_up(self) -> None:
         """The caller blocked the event loop (time.sleep, a long calculation). What has arrived meanwhile is read first."""
-        feed, until = self._feed, time.monotonic() + 0.25
+        feed, until = self._feed, time.monotonic() + _CATCH_UP
         while time.monotonic() < until and not (feed.ended or feed.stopped):
             before = feed.arrived
-            await asyncio.sleep(0.03)
+            await asyncio.sleep(0.1)  # on a busy computer nothing may arrive for a while, although more is waiting
             if feed.arrived == before:
                 return
 
