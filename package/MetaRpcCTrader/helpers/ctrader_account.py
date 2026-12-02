@@ -5,9 +5,9 @@ import asyncio
 import functools
 import http.client
 import json
-import logging
 import os
 import re
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -15,21 +15,22 @@ import urllib.request
 import uuid
 from collections import OrderedDict
 from dataclasses import dataclass, field
-from typing import Any, AsyncIterator, Callable, Coroutine, Iterable, List, Optional, Set, Tuple, TypeVar, cast
-from typing import Awaitable, Dict
+from typing import Any, Callable, Coroutine, Dict, Iterable, List, Optional, Set, Tuple, TypeVar, cast
+from typing import Awaitable
 
 import grpc
 
 from .. import ctrader_pb2 as pb
 from .. import ctrader_pb2_grpc as rpc
-from .errors import ApiException, TradeOutcomeUnknown, is_refusal, stream_may_continue
-from .values import need_id, need_positive
+from .errors import ApiException, TradeOutcomeUnknown, account_closed, is_refusal
+from .stream import EventStream, ReconnectCallback, _Feed
+from .values import TradeCommand, need_id, need_positive, seconds
 
-_LOG = logging.getLogger("MetaRpcCTrader")
 _GUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|[0-9a-fA-F]{32}")
 _REQUEST_ID = re.compile(r"[A-Za-z0-9_-]{8,100}")
 _READ_TRIES = 3
 _REMEMBERED_TRADES = 10_000
+_DISCONNECT_LIMIT = 10.0
 _CHANNEL_OPTIONS = (
     # gRPC must not send anything a second time on its own. Only _read below repeats a call, and it only handles reads.
     ("grpc.enable_retries", 0),
@@ -45,8 +46,6 @@ _CHANNEL_OPTIONS = (
     ("grpc.http2.max_pings_without_data", 0),
 )
 
-#: Called as (stream name, reason) before a stream subscribes again.
-ReconnectCallback = Callable[[str, ApiException], Any]
 _F = TypeVar("_F", bound=Callable[..., Coroutine[Any, Any, Any]])
 
 #: Sends one REST request: (method, url, headers, body, time limit in seconds) -> (HTTP status, text).
@@ -61,11 +60,18 @@ class CTraderSignIn:
     state: str = field(repr=False)
 
 
+class _Connection(str):
+    """A connection id, and which of its lives is meant: the same id can be disconnected and opened again for another account."""
+
+    life: int
+    lists: int
+
+
 def _on_connection(method: _F) -> _F:
-    """Takes the connection id the moment the method is called, before anything waits. A later connect never moves the call."""
+    """Takes the connection the moment the method is called, before anything waits. A later connect never moves the call."""
     @functools.wraps(method)
     def call(self: Any, *args: Any, connection_id: Optional[str] = None, **kwargs: Any) -> Any:
-        return method(self, *args, connection_id=self.id if connection_id is None else connection_id, **kwargs)
+        return method(self, *args, connection_id=self._pin(connection_id), **kwargs)
     return cast(_F, call)
 
 
@@ -76,6 +82,7 @@ class CTraderAccount:
     Trading calls are sent exactly once (see :class:`TradeOutcomeUnknown`).
 
     Every call belongs to the connection that was current when the call was made. Give ``connection_id`` to use another one.
+    Use one account object in one event loop.
 
     An open connection is billed until :meth:`disconnect`. Closing this object or ending the program does not stop it.
     """
@@ -90,8 +97,8 @@ class CTraderAccount:
         ``api_key``: the argument, else the environment variable ``MRPC_API_KEY``, else ``TRIAL``.
         ``grpc_server``: ``host:port`` (TLS). ``http://`` (no TLS) is accepted only for localhost, 127.0.0.1 and [::1].
         ``id``: a GUID of your own, to keep the same connection id on every run. A trial ignores it.
-        ``call_timeout``: time limit of one ordinary call, in seconds.
-        ``stream_silence_timeout``: a stream that brings nothing for this many seconds is dropped and opened again.
+        ``call_timeout``: time limit of one ordinary call, in seconds (more than 0, at most 86400).
+        ``stream_silence_timeout``: a stream that brings nothing for this many seconds (more than 0, at most 86400) is dropped and opened again.
         """
         self.api_key: str = (api_key or "").strip() or (os.environ.get("MRPC_API_KEY") or "").strip() or "TRIAL"
         self.grpc_server: str = (grpc_server or "").strip() or self.DEFAULT_SERVER
@@ -110,10 +117,36 @@ class CTraderAccount:
         self._channel: Optional[grpc.aio.Channel] = None
         self._stubs: Any = None
         self._closed = False
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._open_streams: Set[Any] = set()
+        self._lives: Dict[str, int] = {}
+        self._lists: Dict[str, int] = {}
+        self._account_of: Dict[str, str] = {}
+        self._switching: Dict[str, asyncio.Future] = {}
         self._connection_ids: List[str] = []
         self._lost_connects: "OrderedDict[Tuple[str, str], str]" = OrderedDict()
-        self._trades: "OrderedDict[Tuple[str, str], Tuple[str, str]]" = OrderedDict()
+        self._trades: "OrderedDict[Tuple[str, str], Dict[str, str]]" = OrderedDict()
+
+    def __repr__(self) -> str:
+        return f"<{type(self).__name__} {self.grpc_server}>"
+
+    @property
+    def call_timeout(self) -> float:
+        """Time limit of one ordinary call, in seconds."""
+        return self._call_timeout
+
+    @call_timeout.setter
+    def call_timeout(self, value: float) -> None:
+        self._call_timeout = seconds(value, "call_timeout")
+
+    @property
+    def stream_silence_timeout(self) -> float:
+        """A stream that brings nothing for this many seconds is dropped and opened again."""
+        return self._stream_silence_timeout
+
+    @stream_silence_timeout.setter
+    def stream_silence_timeout(self, value: float) -> None:
+        self._stream_silence_timeout = seconds(value, "stream_silence_timeout")
 
     async def __aenter__(self) -> "CTraderAccount":
         return self
@@ -122,13 +155,17 @@ class CTraderAccount:
         await self.close()
 
     async def close(self) -> None:
-        """Closes the network channel. It does NOT disconnect the account: the connection stays open and billed. Call :meth:`disconnect` first."""
+        """Closes the network channel. It does NOT disconnect the account: the connection stays open and billed.
+
+        Call :meth:`disconnect_all` first.
+        """
         self._closed = True
         for call in list(self._open_streams):  # older grpcio versions leave open streams waiting
             call.cancel()
         if self._channel is not None:
             channel, self._channel = self._channel, None
-            await channel.close()
+            if self._loop is asyncio.get_running_loop():  # the channel of another loop cannot be closed from here
+                await channel.close()
 
     @property
     def is_trial(self) -> bool:
@@ -168,7 +205,8 @@ class CTraderAccount:
 
         Short network and service errors do not end the wait. After an error you may call this again with the same ``sign_in``.
         """
-        until = time.monotonic() + timeout
+        seconds(poll_interval, "poll_interval")
+        until = time.monotonic() + seconds(timeout, "timeout", zero=True)
         while True:
             try:
                 limit = min(self.call_timeout, max(until - time.monotonic(), 1.0))
@@ -196,7 +234,11 @@ class CTraderAccount:
             headers["Content-Type"] = "application/json"
             data = json.dumps(body).encode("utf-8")
         url = ("https://" if self._secure else "http://") + self._target + path
-        status, text = await (transport or _http)(method, url, headers, data, limit)
+        try:
+            # The limit covers everything: the address lookup, the headers and the whole body.
+            status, text = await asyncio.wait_for((transport or _http)(method, url, headers, data, limit), limit)
+        except asyncio.TimeoutError as error:
+            raise ApiException("UNAVAILABLE", "the service did not answer in time", grpc.StatusCode.UNAVAILABLE) from error
         try:
             reply = json.loads(text)
         except ValueError:
@@ -227,24 +269,72 @@ class CTraderAccount:
 
     async def _connect(self, account_id: str, grant: str) -> pb.ConnectionData:
         need_id(account_id, "account_id")
-        wanted = self._chosen_id or self._lost_connects.pop((grant, account_id), "") or str(uuid.uuid4())
+        stubs = self._open()
+        lost = self._lost_connects.pop((grant, account_id), "")
+        wanted = self._chosen_id or lost or str(uuid.uuid4())
+        created = wanted not in self._connection_ids
         self._remember(wanted)
+        switching: Optional[asyncio.Future] = None
+        if self._account_of.get(wanted, account_id) != account_id:
+            # The id was open for another account. Calls of that account wait until it is clear whether the id now belongs to the new one.
+            switching = self._switching[wanted] = asyncio.get_running_loop().create_future()
         try:
-            reply = await self._call(self._open().connection.Connect, pb.ConnectRequest(grant_id=grant, account_id=account_id), wanted)
+            reply = await self._call(stubs.connection.Connect, pb.ConnectRequest(grant_id=grant, account_id=account_id), wanted)
         except grpc.aio.AioRpcError as error:
-            if is_refusal(error):
-                self._forget(wanted)
-            else:
+            if not is_refusal(error):
+                self._lost_connects[(grant, account_id)] = wanted
+                self._new_life(wanted, account_id)
+            elif created:
+                self._forget(wanted)  # a refusal says nothing about an id that was there before
+            elif lost:
                 self._lost_connects[(grant, account_id)] = wanted
             raise ApiException.from_rpc(error, connection_id=wanted) from error
-        except BaseException:
+        except BaseException as error:
             self._lost_connects[(grant, account_id)] = wanted
+            self._new_life(wanted, account_id)
+            if isinstance(error, ApiException):
+                error.connection_id = wanted
             raise
-        self._forget(wanted)
-        self._remember(reply.data.id)
-        self.grant_id = grant
-        self.id = reply.data.id
-        return reply.data
+        else:
+            if reply.data.id != wanted:
+                self._forget(wanted)
+            self._remember(reply.data.id)
+            self._new_life(reply.data.id, account_id)
+            self.grant_id = grant
+            self.id = reply.data.id
+            return reply.data
+        finally:
+            if switching is not None:
+                del self._switching[wanted]
+                switching.set_result(None)
+
+    def _new_life(self, connection_id: str, account_id: Optional[str]) -> None:
+        """After a connect (account_id) or a disconnect (None): kept symbol lists are dropped, and calls for another account end."""
+        self._lists[connection_id] = self._lists.get(connection_id, 0) + 1
+        if account_id is None or self._account_of.get(connection_id, account_id) != account_id:
+            self._lives[connection_id] = self._lives.get(connection_id, 0) + 1
+        if account_id is None:
+            self._account_of.pop(connection_id, None)
+        else:
+            self._account_of[connection_id] = account_id
+
+    def _pin(self, connection_id: Optional[str]) -> str:
+        chosen = self.id if connection_id is None else connection_id
+        if isinstance(chosen, _Connection):
+            return chosen
+        pinned = _Connection(chosen)
+        pinned.life, pinned.lists = self._lives.get(chosen, 0), self._lists.get(chosen, 0)
+        return pinned
+
+    async def _check(self, connection: str) -> None:
+        """Nothing that was started for one account may be sent to another one that now has the same connection id."""
+        if not isinstance(connection, _Connection):
+            return  # Authenticate and Connect
+        while (switching := self._switching.get(connection)) is not None:
+            await asyncio.wait((switching,))
+        if self._lives.get(connection, 0) != connection.life:
+            raise ApiException("CONNECTION_REPLACED", "CONNECTION_REPLACED: this connection was disconnected or opened for another account; nothing was sent.",
+                               grpc.StatusCode.FAILED_PRECONDITION, connection_id=str(connection))
 
     def _remember(self, connection_id: str) -> None:
         if connection_id and connection_id not in self._connection_ids:
@@ -267,14 +357,46 @@ class CTraderAccount:
 
     @_on_connection
     async def disconnect(self, *, connection_id: str = "") -> None:
-        """Closes a connection (the current one by default) and ends its billing. Open positions and orders stay at the broker. Not retried."""
+        """Closes a connection (the current one by default) and ends its billing. Open positions and orders stay at the broker. Not retried.
+
+        It is finished, within 10 seconds, also when the task is cancelled meanwhile; the cancel goes on afterwards.
+        """
+        await _finish(self._disconnect(connection_id))
+
+    async def _disconnect(self, connection: str) -> None:
         try:
-            await self._once(self._open().connection.Disconnect, pb.Empty(), connection_id)
+            await self._once(self._open().connection.Disconnect, pb.Empty(), connection, _DISCONNECT_LIMIT)
         except ApiException as error:
             if error.code == "TERMINAL_INSTANCE_NOT_FOUND":
-                self._forget(connection_id)
+                self._forget(connection)
+                self._new_life(connection, None)
+            elif error.status_code in (grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.DEADLINE_EXCEEDED, grpc.StatusCode.UNKNOWN,
+                                       grpc.StatusCode.INTERNAL, grpc.StatusCode.CANCELLED):
+                self._new_life(connection, None)  # it may be closed
             raise
-        self._forget(connection_id)
+        self._forget(connection)
+        self._new_life(connection, None)
+
+    async def disconnect_all(self) -> List[str]:
+        """Closes every connection of ``connection_ids``, also after an error, and returns the ids that could not be closed.
+
+        Those may still be open and billed: try again, or check https://mrpc.pro/my. A connection the service does not know counts as closed.
+        It is finished, within about 10 seconds, also when the task is cancelled meanwhile; the cancel goes on afterwards.
+        """
+        return await _finish(self._disconnect_all())
+
+    async def _disconnect_all(self) -> List[str]:
+        ids = list(self._connection_ids)
+
+        async def one(connection_id: str) -> bool:
+            try:
+                await self._disconnect(self._pin(connection_id))
+            except ApiException as error:
+                return error.code == "TERMINAL_INSTANCE_NOT_FOUND"
+            return True
+
+        closed = await asyncio.gather(*(one(i) for i in ids))
+        return [i for i, ok in zip(ids, closed) if not ok]
 
     # ---------------------------------------------------------------- reads
 
@@ -289,9 +411,9 @@ class CTraderAccount:
         return await self._read(self._open().account.AccountSummary, pb.Empty(), connection_id)
 
     @_on_connection
-    async def opened_orders(self, *, connection_id: str = "") -> pb.Snapshot:
-        """Open positions and pending orders."""
-        return await self._read(self._open().account.OpenedOrders, pb.Empty(), connection_id)
+    async def opened_orders(self, *, connection_id: str = "", timeout: Optional[float] = None) -> pb.Snapshot:
+        """Open positions and pending orders. ``timeout``: a shorter limit for this call, with its retries."""
+        return await self._read(self._open().account.OpenedOrders, pb.Empty(), connection_id, timeout)
 
     @_on_connection
     async def history(self, request: pb.HistoryRequest, *, connection_id: str = "") -> pb.HistoryReply:
@@ -337,33 +459,42 @@ class CTraderAccount:
         return await self._read(self._open().history.Bars, request, connection_id)
 
     @_on_connection
-    async def get_command(self, operation: str, client_request_id: str, *, connection_id: str = "", timeout: Optional[float] = None) -> pb.Command:
-        """The stored state of a trading command. Commands belong to the connection they were sent on."""
+    async def get_command(self, operation: str, client_request_id: str, *, connection_id: str = "", timeout: Optional[float] = None) -> TradeCommand:
+        """The stored state of a trading command. Commands belong to the connection they were sent on.
+
+        ``timeout``: a shorter limit for this call, with its retries.
+        """
         need_id(operation, "operation")
         need_id(client_request_id, "client_request_id")
         request = pb.GetCommandRequest(operation=operation, client_request_id=client_request_id)
-        return await self._read(self._open().trading.GetCommand, request, connection_id, timeout)
+        command = await self._read(self._open().trading.GetCommand, request, connection_id, timeout)
+        order_type = self._trades.get((operation, client_request_id), {}).get(connection_id, "")
+        return TradeCommand(command, connection_id, order_type)
 
     # ---------------------------------------------------------------- trading: sent exactly once, never replayed
 
     @_on_connection
-    async def order_send(self, request: pb.PlaceOrderRequest, *, connection_id: str = "") -> pb.Command:
-        """Places an order. Quantities are UNITS, not lots. Sent exactly once."""
+    async def order_send(self, request: pb.PlaceOrderRequest, *, connection_id: str = "", timeout: Optional[float] = None) -> TradeCommand:
+        """Places an order. Quantities are UNITS, not lots. Sent exactly once.
+
+        A task that was asked to stop (Ctrl+C, ``task.cancel()``) sends no new order: ``CancelledError`` is raised instead.
+        ``timeout``: a shorter limit for this call.
+        """
         need_id(request.symbol_id, "symbol_id")
         need_positive(request, "quantity", required=True)
         need_positive(request, "price", "stop_loss", "take_profit")
         if request.type == "market" and request.HasField("price"):
             raise ValueError("a market order has no price")
-        return await self._trade("OrderSend", self._open().trading.OrderSend, pb.PlaceOrderRequest(), request, connection_id)
+        return await self._trade("OrderSend", self._open().trading.OrderSend, pb.PlaceOrderRequest(), request, connection_id, timeout)
 
     @_on_connection
-    async def order_cancel(self, request: pb.CancelOrderRequest, *, connection_id: str = "") -> pb.Command:
+    async def order_cancel(self, request: pb.CancelOrderRequest, *, connection_id: str = "") -> TradeCommand:
         """Cancels a pending order. Sent exactly once."""
         need_id(request.order_id, "order_id")
         return await self._trade("OrderCancel", self._open().trading.OrderCancel, pb.CancelOrderRequest(), request, connection_id)
 
     @_on_connection
-    async def order_modify(self, request: pb.ModifyOrderRequest, *, connection_id: str = "") -> pb.Command:
+    async def order_modify(self, request: pb.ModifyOrderRequest, *, connection_id: str = "") -> TradeCommand:
         """Changes a pending order. Sent exactly once."""
         need_id(request.order_id, "order_id")
         need_positive(request, "quantity", "price")
@@ -372,7 +503,7 @@ class CTraderAccount:
         return await self._trade("OrderModify", self._open().trading.OrderModify, pb.ModifyOrderRequest(), request, connection_id)
 
     @_on_connection
-    async def position_close(self, request: pb.ClosePositionRequest, *, connection_id: str = "") -> pb.Command:
+    async def position_close(self, request: pb.ClosePositionRequest, *, connection_id: str = "") -> TradeCommand:
         """Closes a position or part of it. Sent exactly once.
 
         The quantity (UNITS) is required. ``close`` of the top layer fills in the whole position.
@@ -382,7 +513,7 @@ class CTraderAccount:
         return await self._trade("PositionClose", self._open().trading.PositionClose, pb.ClosePositionRequest(), request, connection_id)
 
     @_on_connection
-    async def position_modify(self, request: pb.ModifyPositionRequest, *, connection_id: str = "") -> pb.Command:
+    async def position_modify(self, request: pb.ModifyPositionRequest, *, connection_id: str = "") -> TradeCommand:
         """Changes the stop loss or take profit of a position. Sent exactly once."""
         need_id(request.position_id, "position_id")
         if not request.HasField("stop_loss") and not request.HasField("take_profit"):
@@ -394,41 +525,51 @@ class CTraderAccount:
     # ---------------------------------------------------------------- streams
 
     def on_quotes(self, symbol_ids: Iterable[str], *, on_reconnect: Optional[ReconnectCallback] = None,
-                  connection_id: Optional[str] = None) -> AsyncIterator[pb.StreamEvent]:
-        """Live quotes of 1 to 20 symbols.
+                  connection_id: Optional[str] = None) -> EventStream:
+        """Live quotes of 1 to 20 symbols. A slow reader gets the newest price of every symbol.
 
         The stream stays on the connection that was current when you called this, also after a later ``connect``. It subscribes again by itself
         after a short outage, a rate limit, a normal end by the service (code ``STREAM_ENDED``) and after silence (code ``STREAM_SILENT``).
-        Event sequence numbers then start again, and ``on_reconnect(stream name, reason)`` is called first. The callback runs in the task that reads
-        the stream, on the thread of the event loop: keep it short. An error it raises is logged and does not stop the stream.
+        Event sequence numbers then start again, and ``on_reconnect(stream name, reason)`` is called first. The callback runs on the thread
+        of the event loop: keep it short. An error it raises is logged and does not stop the stream.
         """
         ids = [symbol_ids] if isinstance(symbol_ids, str) else list(symbol_ids)
         if not 1 <= len(ids) <= 20:
             raise ValueError("subscribe to 1 to 20 symbols")
         for symbol_id in ids:
             need_id(symbol_id, "symbol_id")
-        return self._stream("OnQuotes", pb.SubscribeRequest(symbol_ids=ids), on_reconnect, self.id if connection_id is None else connection_id)
+        return self._stream("OnQuotes", pb.SubscribeRequest(symbol_ids=ids), on_reconnect, self._pin(connection_id))
 
-    def on_trade(self, *, on_reconnect: Optional[ReconnectCallback] = None, connection_id: Optional[str] = None) -> AsyncIterator[pb.StreamEvent]:
-        """The full list of positions and orders.
+    def on_trade(self, *, on_reconnect: Optional[ReconnectCallback] = None, connection_id: Optional[str] = None) -> EventStream:
+        """The full list of positions and orders. A slow reader gets the newest list.
 
         It is sent on every change and is also repeated while nothing changes
         (about once a second).
         Compare it with the previous list to find changes. Reconnects like :meth:`on_quotes`.
         """
-        return self._stream("OnTrade", pb.Empty(), on_reconnect, self.id if connection_id is None else connection_id)
+        return self._stream("OnTrade", pb.Empty(), on_reconnect, self._pin(connection_id))
 
-    def on_account(self, *, on_reconnect: Optional[ReconnectCallback] = None, connection_id: Optional[str] = None) -> AsyncIterator[pb.StreamEvent]:
+    def on_account(self, *, on_reconnect: Optional[ReconnectCallback] = None, connection_id: Optional[str] = None) -> EventStream:
         """Account figures, at least once a second. Reconnects like :meth:`on_quotes`."""
-        return self._stream("OnAccount", pb.Empty(), on_reconnect, self.id if connection_id is None else connection_id)
+        return self._stream("OnAccount", pb.Empty(), on_reconnect, self._pin(connection_id))
 
     # ---------------------------------------------------------------- plumbing
 
     def _open(self) -> "_Stubs":
         if self._closed:
-            raise RuntimeError("This account object is closed.")
+            raise account_closed()
+        loop = asyncio.get_running_loop()
+        if self._channel is not None and self._loop is not loop:
+            assert self._loop is not None
+            if not self._loop.is_closed():
+                raise ApiException("WRONG_EVENT_LOOP", "WRONG_EVENT_LOOP: this account object is used in another event loop that is still running. "
+                                   "Make one account object per event loop. Nothing was sent.", grpc.StatusCode.FAILED_PRECONDITION)
+            self._channel = None  # the earlier loop is gone (a second asyncio.run): a new channel in this one
+            self._open_streams.clear()
+            self._switching.clear()
         if self._channel is None:
             # Made here, not in __init__, so that it belongs to the event loop that uses it.
+            self._loop = loop
             if self._secure:
                 self._channel = grpc.aio.secure_channel(self._target, grpc.ssl_channel_credentials(), options=_CHANNEL_OPTIONS)
             else:
@@ -437,9 +578,10 @@ class CTraderAccount:
         return self._stubs
 
     def _metadata(self, connection_id: str) -> tuple:
-        return (("apikey", self.api_key), ("id", connection_id)) if connection_id else (("apikey", self.api_key),)
+        return (("apikey", self.api_key), ("id", str(connection_id))) if connection_id else (("apikey", self.api_key),)
 
     async def _call(self, method: Any, request: Any, connection_id: str, timeout: Optional[float] = None) -> Any:
+        await self._check(connection_id)
         try:
             limit = self.call_timeout if timeout is None else min(timeout, self.call_timeout)
             return _answered(await method(request, metadata=self._metadata(connection_id), timeout=limit))
@@ -447,33 +589,47 @@ class CTraderAccount:
             # close() cancels open calls. That must not look as if the caller's own task had been cancelled.
             cancelling = getattr(asyncio.current_task(), "cancelling", None)  # Python 3.11 and newer
             if self._closed and not (cancelling and cancelling()):
-                raise _account_closed() from error
+                raise account_closed() from error
             raise
 
-    async def _once(self, method: Any, request: Any, connection_id: str) -> Any:
+    async def _once(self, method: Any, request: Any, connection_id: str, timeout: Optional[float] = None) -> Any:
         try:
-            return await self._call(method, request, connection_id)
+            return await self._call(method, request, connection_id, timeout)
         except grpc.aio.AioRpcError as error:
             raise ApiException.from_rpc(error, connection_id=connection_id) from error
 
     async def _read(self, method: Any, request: Any, connection_id: str, timeout: Optional[float] = None) -> Any:
         attempt = 1
+        until = None if timeout is None else time.monotonic() + seconds(timeout, "timeout")
         while True:
             try:
-                return await self._call(method, request, connection_id, timeout)
+                return await self._call(method, request, connection_id, None if until is None else max(until - time.monotonic(), 0.1))
             except grpc.aio.AioRpcError as error:
-                if error.code() is not grpc.StatusCode.UNAVAILABLE or attempt >= _READ_TRIES:
+                late = until is not None and time.monotonic() + 0.25 * attempt >= until
+                if error.code() is not grpc.StatusCode.UNAVAILABLE or attempt >= _READ_TRIES or late:
                     raise ApiException.from_rpc(error, connection_id=connection_id) from error
             await asyncio.sleep(0.25 * attempt)
             attempt += 1
 
-    async def _trade(self, operation: str, method: Any, copy: Any, request: Any, connection_id: str) -> pb.Command:
+    async def _trade(self, operation: str, method: Any, copy: Any, request: Any, connection: str, timeout: Optional[float] = None) -> TradeCommand:
         copy.CopyFrom(request)  # the caller's request is never changed
         copy.client_request_id = request_id = _request_id(copy.client_request_id)
-        self._trades[(operation, request_id)] = (connection_id, getattr(copy, "type", ""))
+        limit = self.call_timeout if timeout is None else min(seconds(timeout, "timeout"), self.call_timeout)
+        try:
+            await self._check(connection)
+        except ApiException as error:  # nothing was sent
+            error.client_request_id = request_id
+            raise
+        cancelling = getattr(asyncio.current_task(), "cancelling", None)  # Python 3.11 and newer
+        if operation == "OrderSend" and cancelling and cancelling():
+            # The program asked this task to stop, and something swallowed it. A stopped program opens nothing new.
+            raise asyncio.CancelledError("this task was asked to stop: no new order is sent")
+        self._open()
+        connection_id, order_type = str(connection), getattr(copy, "type", "")
+        self._trades.setdefault((operation, request_id), {})[connection_id] = order_type
         if len(self._trades) > _REMEMBERED_TRADES:
             self._trades.popitem(last=False)
-        call = method(copy, metadata=self._metadata(connection_id), timeout=self.call_timeout)
+        call = method(copy, metadata=self._metadata(connection_id), timeout=limit)
         # From here on the request may be on its way. Whatever goes wrong, it is never sent again.
         try:
             command = _answered(await call)
@@ -488,61 +644,25 @@ class CTraderAccount:
             raise TradeOutcomeUnknown(operation, request_id, connection_id, grpc.StatusCode.UNKNOWN, error) from error
         if not command.operation and command.state == pb.COMMAND_STATE_UNSPECIFIED:  # "OK" without a command proves nothing
             raise TradeOutcomeUnknown(operation, request_id, connection_id, grpc.StatusCode.UNKNOWN)
-        return command
+        return TradeCommand(command, connection_id, order_type)
 
-    def _sent_trade(self, operation: str, client_request_id: str) -> Tuple[Optional[str], str]:
-        """The connection and the order type of a trade this object sent."""
-        return self._trades.get((operation, client_request_id), (None, ""))
+    def _sent_on(self, operation: str, client_request_id: str) -> Dict[str, str]:
+        """The connections on which this object sent a trade with this request id, and the order type."""
+        return self._trades.get((operation, client_request_id), {})
 
-    async def _stream(self, name: str, request: Any, on_reconnect: Optional[ReconnectCallback], connection_id: str) -> AsyncIterator[pb.StreamEvent]:
-        wait = 0.5
-        while True:
-            call = getattr(self._open().streams, name)(request, metadata=self._metadata(connection_id))
+    def _stream(self, name: str, request: Any, on_reconnect: Optional[ReconnectCallback], connection: str) -> EventStream:
+        async def subscribe() -> Any:
+            stubs = self._open()
+            await self._check(connection)
+            call = getattr(stubs.streams, name)(request, metadata=self._metadata(connection))
             self._open_streams.add(call)
-            reading: Optional[asyncio.Future] = None
-            lost: Optional[ApiException] = None
-            try:
-                while lost is None:
-                    # A task of its own, so that only the caller's cancel ever arrives here as a cancel. Not "async for event in call": that makes the
-                    # call refer to itself, and the socket then stays open after close() until Python's garbage collector happens to run.
-                    reading = asyncio.ensure_future(call.read())
-                    await asyncio.wait((reading,), timeout=self.stream_silence_timeout)
-                    if not reading.done():
-                        lost = ApiException("STREAM_SILENT", "STREAM_SILENT: nothing arrived for too long; subscribing again.", grpc.StatusCode.DEADLINE_EXCEEDED)
-                        break
-                    if reading.cancelled():
-                        if self._closed:
-                            raise _account_closed()
-                        lost = ApiException("CANCELLED", "the stream was cancelled; subscribing again.", grpc.StatusCode.CANCELLED)
-                        break
-                    event = reading.result()
-                    if event is grpc.aio.EOF:
-                        # The service ends streams normally when it is updated. The client is expected to subscribe again.
-                        lost = ApiException("STREAM_ENDED", "STREAM_ENDED: the service ended the stream; subscribing again.", grpc.StatusCode.OK)
-                        break
-                    wait = 0.5
-                    yield _answered(event)
-            except grpc.aio.AioRpcError as error:
-                lost = ApiException.from_rpc(error, connection_id=connection_id)
-                if self._closed:
-                    raise _account_closed() from error
-                if not stream_may_continue(error):
-                    raise lost from error
-            finally:
-                self._open_streams.discard(call)
-                call.cancel()
-                if reading is not None and not reading.cancel() and not reading.cancelled():
-                    reading.exception()  # seen: no "never retrieved" warning
-                reading = None
-            if on_reconnect is not None:
-                try:
-                    on_reconnect(name, lost)
-                except Exception:
-                    _LOG.exception("The on_reconnect callback of %s failed. The stream goes on.", name)
-            await asyncio.sleep(wait)
-            wait = min(wait * 2, 10.0)
-            if self._closed:
-                raise _account_closed()
+            return call
+
+        def leave(call: Any) -> None:
+            self._open_streams.discard(call)
+            call.cancel()
+
+        return EventStream(_Feed(name, subscribe, leave, lambda: self._closed, on_reconnect, lambda: self._stream_silence_timeout))
 
 
 class _Stubs:
@@ -565,17 +685,47 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 async def _http(method: str, url: str, headers: Dict[str, str], body: Optional[bytes], limit: float) -> Tuple[int, str]:
+    loop = asyncio.get_running_loop()
+    answer: asyncio.Future = loop.create_future()
+    until = time.monotonic() + limit
+
+    def text(response: Any) -> str:
+        parts: List[bytes] = []
+        while part := response.read1(65536):
+            parts.append(part)
+            if time.monotonic() > until or sum(map(len, parts)) > 1_000_000:
+                raise OSError("the answer is too slow or too large")
+        return b"".join(parts).decode("utf-8", "replace")
+
     def send() -> Tuple[int, str]:
         request = urllib.request.Request(url, data=body, headers=headers, method=method)
         try:
             with urllib.request.build_opener(_NoRedirect).open(request, timeout=limit) as response:
-                return response.status, response.read().decode("utf-8", "replace")
+                return response.status, text(response)
         except urllib.error.HTTPError as error:
             with error:
-                return error.code, error.read().decode("utf-8", "replace")
-        except (OSError, http.client.HTTPException) as error:
-            raise ApiException("UNAVAILABLE", "the service could not be reached", grpc.StatusCode.UNAVAILABLE) from error
-    return await asyncio.to_thread(send)
+                return error.code, text(error)
+
+    def run() -> None:
+        try:
+            result: Any = send()
+        except (OSError, http.client.HTTPException):
+            result = ApiException("UNAVAILABLE", "the service could not be reached", grpc.StatusCode.UNAVAILABLE)
+        except Exception as error:
+            result = error
+
+        def give() -> None:
+            if not answer.done():
+                answer.set_exception(result) if isinstance(result, Exception) else answer.set_result(result)
+
+        try:
+            loop.call_soon_threadsafe(give)
+        except RuntimeError:
+            pass  # the loop is closed: nobody waits any more
+
+    # A daemon thread: a server that never finishes its answer must not keep the program from ending.
+    threading.Thread(target=run, daemon=True, name="CTrader sign-in").start()
+    return await answer
 
 
 def _keep_polling(error: ApiException) -> bool:
@@ -589,8 +739,20 @@ def _text(values: Dict[str, Any], name: str) -> str:
     return value if isinstance(value, str) else ""
 
 
-def _account_closed() -> ApiException:
-    return ApiException("CANCELLED", "the account object was closed", grpc.StatusCode.CANCELLED)
+async def _finish(work: Coroutine[Any, Any, Any]) -> Any:
+    """Finishes the work also when the calling task is cancelled, and lets the cancel go on afterwards. The work has its own time limit."""
+    task = asyncio.ensure_future(work)
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.wait((task,))
+        except asyncio.CancelledError:
+            cancelled = True
+    if cancelled:
+        if not task.cancelled():
+            task.exception()  # seen: no "never retrieved" warning
+        raise asyncio.CancelledError()
+    return task.result()
 
 
 def _answered(reply: Any) -> Any:

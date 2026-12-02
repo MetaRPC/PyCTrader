@@ -1,12 +1,51 @@
-"""Exact decimals. Binary floating point never reaches the wire."""
+"""Exact decimals, checked options and the answer of a trading call. Binary floating point never reaches the wire."""
 from __future__ import annotations
 
+import math
 from decimal import Decimal, InvalidOperation
-from typing import Any, Optional, Union
+from typing import TYPE_CHECKING, Any, Optional, Union
 
 from .. import ctrader_pb2 as pb
 
 Number = Union[Decimal, int]
+
+if TYPE_CHECKING:
+    class TradeCommand(pb.Command):
+        message: pb.Command
+        connection_id: str
+        order_type: str
+
+        def __init__(self, message: pb.Command, connection_id: str, order_type: str = "") -> None: ...
+else:
+    class TradeCommand:
+        """The answer of a trading call. It has every field of the ``Command`` message, and it knows the connection it belongs to.
+
+        ``message``: the plain ``Command`` message. ``connection_id``: keep it private.
+        """
+
+        __slots__ = ("message", "connection_id", "order_type")
+
+        def __init__(self, message, connection_id, order_type=""):
+            self.message, self.connection_id, self.order_type = message, str(connection_id), order_type
+
+        def __getattr__(self, name):
+            if name in TradeCommand.__slots__:
+                raise AttributeError(name)
+            return getattr(self.message, name)
+
+        def __eq__(self, other):
+            if isinstance(other, TradeCommand):
+                return (self.message, self.connection_id) == (other.message, other.connection_id)
+            return NotImplemented
+
+        __hash__ = None
+
+        def __repr__(self):
+            m = self.message
+            return f"<TradeCommand {m.operation} {pb.CommandState.Name(m.state)} request {m.client_request_id}>"
+
+        def __reduce__(self):
+            return TradeCommand, (self.message, self.connection_id, self.order_type)
 
 
 def dec(value: Number) -> pb.DecimalValue:
@@ -58,3 +97,12 @@ def positive(value: Number, name: str) -> pb.DecimalValue:
     if value <= 0:
         raise ValueError(name + " must be more than zero")
     return wire
+
+
+def seconds(value: Any, name: str, *, zero: bool = False) -> float:
+    """Refuses a time limit that is not a number of seconds above zero (or zero, where allowed) and at most one day."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(name + " must be a number of seconds")
+    if not math.isfinite(value) or value < 0 or value > 86_400 or (value == 0 and not zero):
+        raise ValueError(f"{name} must be {'from' if zero else 'more than'} 0 {'to' if zero else 'and at most'} 86400 seconds")
+    return float(value)

@@ -48,6 +48,13 @@ class State:
         self.opened = None            # positions that are added once an order was sent
         self.stream_failures = []     # (status, detail) streams fail with first
         self.silent_streams = 0
+        self.no_eurusd = False        # the account has no EURUSD position at first
+        self.netting = None           # (side, size) of the one EURUSD position of an account that nets positions
+        self.read_failures = []       # (status, detail) OpenedOrders fails with first
+        self.read_delay = 0.0
+        self.disconnect_failures = {} # connection id -> (status, detail)
+        self.disconnect_delay = 0.0
+        self.burst = 0
 
     def count(self, method):
         return self.calls.get(method, 0)
@@ -101,6 +108,11 @@ class Connection(rpc.ConnectionServicer):
 
     async def Disconnect(self, request, context):
         await self.state.saw("Disconnect", request, context)
+        self.state.disconnected = getattr(self.state, "disconnected", []) + [self.state.metadata["Disconnect"].get("id")]
+        await asyncio.sleep(self.state.disconnect_delay)
+        failure = self.state.disconnect_failures.get(self.state.metadata["Disconnect"].get("id"))
+        if failure:
+            await context.abort(*failure)
         return pb.Empty()
 
 
@@ -114,9 +126,17 @@ class Account(rpc.AccountHelperServicer):
 
     async def OpenedOrders(self, request, context):
         await self.state.saw("OpenedOrders", request, context)
+        await asyncio.sleep(self.state.read_delay)
+        if self.state.read_failures:
+            await context.abort(*self.state.read_failures.pop(0))
+        if self.state.netting is not None:
+            side, size = self.state.netting
+            return pb.Snapshot(positions=[pb.Position(id="net", symbol_id="7", side=side, quantity=pb.DecimalValue(value=str(size)), price=pb.DecimalValue(value="1.1"))] if size else [])
         positions = [pb.Position(id="p1", symbol_id="7", quantity=pb.DecimalValue(value="1000.50")), pb.Position(id="p2", symbol_id="8", quantity=pb.DecimalValue(value="7"))]
+        if self.state.no_eurusd:
+            positions = positions[1:]
         if self.state.count("OrderSend"):
-            positions += [pb.Position(id="p9", symbol_id="7", side="buy", quantity=pb.DecimalValue(value="1000"))] if self.state.opened is None else self.state.opened
+            positions += [pb.Position(id="p9", symbol_id="7", side="buy", quantity=pb.DecimalValue(value="1000"), price=pb.DecimalValue(value="1.10001"))] if self.state.opened is None else self.state.opened
         if self.state.count("PositionClose"):
             closed = self.state.requests["PositionClose"].position_id
             positions = [p for p in positions if p.id != closed or closed != "p9"]
@@ -149,7 +169,7 @@ class Market(rpc.MarketInfoServicer):
             return pb.InstrumentsReply(instruments=[pb.Instrument(id=i, name=n) for i, n in self.state.instruments])
         if self.state.accounts.get(self.state.metadata["Symbols"].get("id")) == "43":  # another account: other ids
             return pb.InstrumentsReply(instruments=[pb.Instrument(id="41", name="EURUSD"), pb.Instrument(id="7", name="XAUUSD")])
-        return pb.InstrumentsReply(instruments=[pb.Instrument(id="7", name="EURUSD", min_quantity=pb.DecimalValue(value="1000"))])
+        return pb.InstrumentsReply(instruments=[pb.Instrument(id="7", name="EURUSD", digits=5, min_quantity=pb.DecimalValue(value="1000"))])
 
     async def SymbolInfo(self, request, context):
         await self.state.saw("SymbolInfo", request, context)
@@ -184,6 +204,10 @@ class Trading(rpc.TradingHelperServicer):
             await context.abort(s.trade_failure, s.trade_detail)
         if s.trade_empty:
             return pb.Command()
+        if s.netting is not None and operation == "OrderSend" and s.trade_state in (pb.SUBMITTED, pb.COMPLETED):
+            signed = (1 if s.netting[0] == "buy" else -1) * s.netting[1] + (1 if request.side == "buy" else -1) * int(request.quantity.value)
+            s.netting = ("buy" if signed > 0 else "sell", abs(signed))
+            return pb.Command(client_request_id=request.client_request_id, operation=operation, state=pb.COMPLETED, position_id="net")
         return pb.Command(client_request_id=request.client_request_id, operation=operation, state=s.trade_state, order_id="o9",
                           position_id="p9" if s.trade_state == pb.COMPLETED and s.opened is None else "")
 
@@ -232,6 +256,11 @@ class Streams(rpc.SubscriptionServiceServicer):
         if self.state.stream_failures:
             await context.abort(*self.state.stream_failures.pop(0))
         yield pb.StreamEvent(sequence=1, kind="quote", quote=pb.Quote(symbol_id=request.symbol_ids[0]))
+        for n in range(self.state.burst):
+            for symbol in request.symbol_ids:
+                yield pb.StreamEvent(sequence=n + 2, kind="quote", quote=pb.Quote(symbol_id=symbol, timestamp_ms=n))
+        if self.state.burst:
+            await asyncio.sleep(60)
         if self.state.silent_streams > 0:
             self.state.silent_streams -= 1
             await asyncio.sleep(60)

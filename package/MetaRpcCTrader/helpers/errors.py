@@ -1,8 +1,9 @@
 """Errors raised by the CTrader SDK."""
 from __future__ import annotations
 
+import asyncio
 import re
-from typing import Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import grpc
 
@@ -49,6 +50,13 @@ class ApiException(Exception):
         #: The HTTP status, for the browser sign-in calls only.
         self.http_status = http_status
 
+    def __reduce__(self) -> Tuple[Any, ...]:
+        # Every field survives copy, pickle and the way through a process pool. A cause becomes text: it may not be picklable itself.
+        fields = dict(self.__dict__)
+        if fields.get("cause") is not None:
+            fields["cause"] = RuntimeError(repr(fields["cause"]))
+        return _rebuild, (type(self), self.args, fields)
+
     @classmethod
     def from_rpc(cls, error: grpc.aio.AioRpcError, client_request_id: str = "", connection_id: str = "") -> "ApiException":
         """Turns a gRPC error into an ApiException."""
@@ -60,6 +68,9 @@ class TradeOutcomeUnknown(ApiException):
     """A trading call lost its answer. The trade may or may not have happened. It was NOT sent again.
 
     Ask ``resolve_outcome`` of the service layer, and check the open positions, before doing anything else.
+
+    ``stopped`` is True when your own program cancelled the task (Ctrl+C, a time limit, ``task.cancel()``). Do not go on trading then: raise it again.
+    ``results`` holds what ``close_all`` had done so far.
     """
 
     OUTCOME_UNKNOWN = "TRADE_OUTCOME_UNKNOWN"
@@ -72,6 +83,18 @@ class TradeOutcomeUnknown(ApiException):
             status_code, client_request_id=client_request_id, connection_id=connection_id)
         self.operation = operation
         self.cause = cause
+        self.stopped = isinstance(cause, asyncio.CancelledError)
+        self.results: List[Any] = []
+
+
+def _rebuild(kind: type, args: Tuple[Any, ...], fields: Dict[str, Any]) -> BaseException:
+    error = kind.__new__(kind, *args)
+    error.__dict__.update(fields)
+    return error
+
+
+def account_closed() -> ApiException:
+    return ApiException("ACCOUNT_CLOSED", "ACCOUNT_CLOSED: the account object was closed", grpc.StatusCode.CANCELLED)
 
 
 def reason_of(detail: str) -> Optional[str]:

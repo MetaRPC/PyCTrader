@@ -28,7 +28,7 @@ DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\rctrader.proto\x1
 
 _globals = globals()
 _builder.BuildMessageAndEnumDescriptors(DESCRIPTOR, _globals)
-_builder.BuildTopDescriptorsAndMessages(DESCRIPTOR, 'ctrader_pb2', _globals)
+_builder.BuildTopDescriptorsAndMessages(DESCRIPTOR, 'MetaRpcCTrader.ctrader_pb2', _globals)
 if not _descriptor._USE_C_DESCRIPTORS:
   _globals['DESCRIPTOR']._loaded_options = None
   _globals['DESCRIPTOR']._serialized_options = b'\n\024pro.mrpc.ctrader.apiP\001Z0github.com/MetaRPC/GoCTrader/package;ctrader_api\252\002\023MetaRPC.CTrader.Api'

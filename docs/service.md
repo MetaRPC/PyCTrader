@@ -26,5 +26,5 @@ positions = await service.positions("EURUSD")
 
 ## Symbols
 
-Symbol ids belong to one connection: the same id can be another instrument on another account. The service keeps one list per connection.
+Symbol ids belong to one connection: the same id can be another instrument on another account. The service reads the list again after every connect.
 An exact name wins, then a name that differs only in upper and lower case, then an id. If two instruments fit, you get `SYMBOL_AMBIGUOUS` and nothing is sent.

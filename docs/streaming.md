@@ -1,21 +1,26 @@
 # Streaming
 
 ```python
-from contextlib import aclosing
-
 def told(stream, reason):
     print(stream, "subscribes again:", reason.code)
 
-async with aclosing(account.on_quotes([symbol.id], on_reconnect=told)) as events:
-    async for event in events:
+async with account.on_quotes([symbol.id], on_reconnect=told) as stream:
+    async for event in stream:
         print(to_decimal(event.quote.bid), to_decimal(event.quote.ask))
 ```
 
-`aclosing` closes the stream at once when you leave the loop.
+`async with` closes the stream at once when you leave the loop.
 
 * `on_quotes(symbol_ids)`: prices of 1 to 20 symbols
 * `on_trade()`: the full list of positions and orders. It comes on every change and repeats while nothing changes, about once a second. Compare it with the previous list to find changes.
 * `on_account()`: account figures, at least once a second
+
+## Slow loops
+
+A reader runs in the background. If your loop is slower than the stream, you get the newest price of every symbol (`on_quotes`) or the newest list (`on_trade`, `on_account`);
+older events are left out. Look at `timestamp_ms` of the event, and at gaps in `sequence`.
+
+## One connection
 
 A stream stays on the connection that was current when you opened it. If that connection is gone, the stream ends with `TERMINAL_INSTANCE_NOT_FOUND`.
 
@@ -31,8 +36,11 @@ A stream stays on the connection that was current when you opened it. If that co
 
 It waits 0.5 seconds at first and 10 seconds at most. Event sequence numbers then start again. Any other error ends the stream with `ApiException`.
 
-`on_reconnect(stream, reason)` runs in the task that reads the stream, on the thread of the event loop. Keep it short. An error it raises is logged and does not stop the stream.
+`on_reconnect(stream, reason)` runs on the thread of the event loop. Keep it short. An error it raises is logged and does not stop the stream.
 
 A dead network link is noticed by a ping every 20 seconds.
 
-Cancel the reading task, or leave the loop, to stop a stream. Stop your streams before you call `account.close()`.
+## Stopping
+
+Call `stream.stop()` from any task, thread or signal handler: the loop ends quietly. Leaving the loop or cancelling the reading task stops the stream too.
+Stop your streams before you call `account.close()`.

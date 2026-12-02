@@ -2,6 +2,9 @@
 
 An open connection is billed until it is disconnected. Ending the program does not stop it.
 
+Ctrl+C (or SIGTERM) stops the example in order: no new order is sent, the trading example tries once to close what it opened, and the
+connection is closed. Pressing Ctrl+C again does not interrupt that. Only killing the process does.
+
 Settings come from environment variables:
   MRPC_API_KEY              your key from https://mrpc.pro/my (without it the key TRIAL is used: about 15 minutes)
   CTRADER_ACCESS_TOKEN      your Spotware access token; without it your browser is used.
@@ -10,7 +13,9 @@ Settings come from environment variables:
 """
 import asyncio
 import os
+import signal
 import sys
+import threading
 
 from MetaRpcCTrader import ApiException, CTraderAccount
 
@@ -26,13 +31,27 @@ async def sign_in(account):
     await account.complete_browser_sign_in(started)
 
 
+async def ask(prompt):
+    """input() in a thread that does not keep the program alive, so that Ctrl+C works while it waits."""
+    loop, answer = asyncio.get_running_loop(), asyncio.get_running_loop().create_future()
+
+    def read():
+        try:
+            text = input(prompt)
+        except (EOFError, KeyboardInterrupt):
+            text = ""
+        loop.call_soon_threadsafe(lambda: answer.done() or answer.set_result(text))
+    threading.Thread(target=read, daemon=True).start()
+    return (await answer).strip()
+
+
 async def choose(accounts):
     """Shows the accounts and returns the demo account you choose. Live accounts are refused."""
     if not accounts:
         raise SystemExit("This sign-in has no accounts.")
     for a in accounts:
         print(f"account {a.account_number}  {a.name}  {a.currency}  {'live' if a.live else 'demo'}")
-    wanted = os.environ.get("CTRADER_ACCOUNT_NUMBER") or (await asyncio.to_thread(input, "Account number to use: ")).strip()
+    wanted = os.environ.get("CTRADER_ACCOUNT_NUMBER") or await ask("Account number to use: ")
     for a in accounts:
         if a.account_number == wanted:
             if a.live:
@@ -48,17 +67,35 @@ async def session(run, account):
         await account.connect(chosen.account_id)
         await run(account)
     finally:
-        # Also after an error, and also when the answer of connect was lost.
-        for connection_id in account.connection_ids:
-            try:
-                await account.disconnect(connection_id=connection_id)
-            except ApiException as error:
-                print(f"Not disconnected ({error.code}). Check your open connections at https://mrpc.pro/my", file=sys.stderr)
+        # Also after an error, after Ctrl+C, and when the answer of connect was lost.
+        failed = await account.disconnect_all()
+        if failed:
+            print(f"WARNING: {len(failed)} connection(s) may still be open and billed. Check https://mrpc.pro/my", file=sys.stderr)
 
 
 async def _main(run):
-    async with CTraderAccount() as account:
-        await session(run, account)
+    task, loop = asyncio.current_task(), asyncio.get_running_loop()
+    asked = []
+
+    def stop():
+        if not asked:
+            asked.append(True)
+            print("Stopping. Please wait.", file=sys.stderr)
+            task.cancel()
+        else:
+            print("Already stopping. Please wait.", file=sys.stderr)
+
+    before = {}
+    for name in ("SIGINT", "SIGTERM", "SIGBREAK"):
+        if hasattr(signal, name):
+            number = getattr(signal, name)
+            before[number] = signal.signal(number, lambda *_: loop.call_soon_threadsafe(stop))
+    try:
+        async with CTraderAccount() as account:
+            await session(run, account)
+    finally:
+        for number, handler in before.items():
+            signal.signal(number, handler)
 
 
 def main(run):
@@ -67,3 +104,5 @@ def main(run):
     except ApiException as error:
         print(f"{error.code}: {error.message}", file=sys.stderr)
         raise SystemExit(1) from None
+    except asyncio.CancelledError:
+        raise SystemExit("Stopped.") from None

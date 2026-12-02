@@ -2,7 +2,7 @@
 
 ## Install
 
-Python 3.10 or newer. Install from the repository:
+Python 3.11 or newer. Install from the repository:
 
 ```bash
 pip install "git+https://github.com/MetaRPC/PyCTrader.git#subdirectory=package"
@@ -56,9 +56,17 @@ try:
     summary = await account.account_summary()
     print(to_decimal(summary.balance), summary.currency)
 finally:
-    for connection_id in account.connection_ids:
-        await account.disconnect(connection_id=connection_id)
+    failed = await account.disconnect_all()
+    if failed:
+        print("WARNING: a connection may still be open and billed. Check https://mrpc.pro/my")
 ```
+
+`disconnect_all` tries every connection, goes on after an error and returns the ids it could not close. A connection the service does not know counts as closed.
+It finishes within about 10 seconds, also when the task is cancelled meanwhile. `disconnect` does the same for one connection.
+
+!!! warning "Ctrl+C, SIGTERM and killing the process"
+    `asyncio.run` turns Ctrl+C into a cancel, so `finally` blocks run. By default SIGTERM ends Python without them, and killing the process always does.
+    `examples/sign_in.py` shows how to handle SIGTERM too.
 
 !!! danger "Billing"
     A connection is billed from `connect` until `disconnect`. The first hour is the minimum.
@@ -68,7 +76,8 @@ finally:
 
 * Every call uses the connection that was current when you made the call. A later `connect` never moves a running call, stream or helper to another account.
 * Connecting again does not close the earlier connection. `account.connection_ids` lists all that are open, or may be open.
-* When the answer of `connect` is lost, call it again with the same account. It sends the same id, so there is no second connection. (A trial ignores this.)
-* Pass your own GUID as `id` to the constructor to use the same connection id on every run. One id belongs to one account.
+* When the answer of `connect` is lost, the id it tried stays in `connection_ids` (and in the exception). Call `connect` again with the same account: it sends the same id, so there is no second connection. (A trial ignores this.)
+* Pass your own GUID as `id` to the constructor to use the same connection id on every run. One id belongs to one account at a time. After `disconnect` it may be opened for another account; calls and streams that were started before then end with `CONNECTION_REPLACED`, and the symbol list is read again.
+* Use one account object in one event loop. In a second `asyncio.run` it opens a new channel by itself; in a loop of another thread that runs at the same time you get `WRONG_EVENT_LOOP` and nothing is sent.
 
 `disconnect` closes the connection. Open positions and orders stay at the broker.

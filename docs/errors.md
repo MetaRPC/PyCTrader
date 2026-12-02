@@ -30,6 +30,10 @@
 | `TRIAL_ACCOUNT_LIMIT` | this account used its trials of today |
 | `SYMBOL_NOT_FOUND` | the name is not one of `symbols()` |
 | `SYMBOL_AMBIGUOUS` | more than one instrument fits: use the exact name or the id |
+| `AMBIGUOUS_REQUEST_ID` | the request id was used on several connections: give `connection_id` |
+| `CONNECTION_REPLACED` | the connection was disconnected or opened for another account after you started this; nothing was sent |
+| `ACCOUNT_CLOSED` | `close()` was called on this account object |
+| `WRONG_EVENT_LOOP` | use one account object per event loop; nothing was sent |
 | `POSITION_NOT_FOUND` | no open position has this id; nothing was sent |
 | `POSITION_QUANTITY_UNAVAILABLE` | the size of the position is not known; nothing was sent |
 | `RATE_LIMITED`, `AUTHORITY_BUSY` | wait a little |

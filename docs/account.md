@@ -13,6 +13,7 @@ Every method takes an optional `connection_id`; without it the current connectio
 | `connect_by_token()` | checks the connection |
 | `reconnect(force)` | repairs the broker link |
 | `disconnect(connection_id)` | closes a connection and ends its billing |
+| `disconnect_all()` | closes every connection; returns the ids that failed |
 | `close()` | closes the network channel only; the connection stays open and billed |
 | `connection_ids`, `is_trial` | connections not disconnected yet; whether the key is TRIAL |
 | `get_capabilities()` | what the service supports; needs no connection |
@@ -35,6 +36,10 @@ Every method takes an optional `connection_id`; without it the current connectio
 | `on_quotes(symbol_ids)` | stream of prices of 1 to 20 symbols |
 | `on_trade()` | stream of positions and orders |
 | `on_account()` | stream of account figures |
+
+Trading calls and `get_command` return a `TradeCommand`: it has every field of the `Command` message, and it knows its connection.
+
+Time limits (`call_timeout`, `stream_silence_timeout`, the `timeout` of a wait) are seconds, more than 0 and at most 86400. Anything else is refused.
 
 Reads are tried up to three times when the service is briefly unavailable (status `UNAVAILABLE`). Nothing else is repeated.
 

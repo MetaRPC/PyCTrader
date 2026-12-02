@@ -7,7 +7,7 @@ import grpc
 
 from .. import ctrader_pb2 as pb
 from .errors import ApiException, TradeOutcomeUnknown
-from .values import Number, need_id, positive, to_decimal
+from .values import Number, TradeCommand, need_id, positive, to_decimal
 from .ctrader_account import CTraderAccount, _on_connection, _request_id
 from .ctrader_service import TradeResult, CTraderService
 
@@ -21,7 +21,7 @@ class CloseResult(NamedTuple):
     position_id: str
     client_request_id: str
     sent: bool
-    command: Optional[pb.Command]
+    command: Optional[TradeCommand]
     error: Optional[ApiException]
 
 
@@ -35,18 +35,24 @@ class CTraderSugar:
         #: The service below.
         self.service = CTraderService(service) if isinstance(service, CTraderAccount) else service
 
+    def __repr__(self) -> str:
+        return f"<{type(self).__name__} of {self.service.account!r}>"
+
+    def _pin(self, connection_id: Optional[str]) -> str:
+        return self.service._pin(connection_id)
+
     @property
     def id(self) -> str:
         """The current connection id of the account."""
         return self.service.id
 
     @_on_connection
-    async def buy_market(self, symbol: str, units: Number, *, connection_id: str = "") -> pb.Command:
+    async def buy_market(self, symbol: str, units: Number, *, connection_id: str = "") -> TradeCommand:
         """Buys at market. The answer is often only SUBMITTED; :meth:`buy_market_and_wait` waits for the position."""
         return await self.service.order(symbol, "buy", "market", units, connection_id=connection_id)
 
     @_on_connection
-    async def sell_market(self, symbol: str, units: Number, *, connection_id: str = "") -> pb.Command:
+    async def sell_market(self, symbol: str, units: Number, *, connection_id: str = "") -> TradeCommand:
         """Sells at market. The answer is often only SUBMITTED; :meth:`sell_market_and_wait` waits for the position."""
         return await self.service.order(symbol, "sell", "market", units, connection_id=connection_id)
 
@@ -62,31 +68,31 @@ class CTraderSugar:
 
     @_on_connection
     async def buy_limit(self, symbol: str, units: Number, price: Number, stop_loss: Optional[Number] = None, take_profit: Optional[Number] = None, *,
-                        connection_id: str = "") -> pb.Command:
+                        connection_id: str = "") -> TradeCommand:
         """Places a buy limit."""
         return await self.service.order(symbol, "buy", "limit", units, price, stop_loss, take_profit, connection_id=connection_id)
 
     @_on_connection
     async def sell_limit(self, symbol: str, units: Number, price: Number, stop_loss: Optional[Number] = None, take_profit: Optional[Number] = None, *,
-                         connection_id: str = "") -> pb.Command:
+                         connection_id: str = "") -> TradeCommand:
         """Places a sell limit."""
         return await self.service.order(symbol, "sell", "limit", units, price, stop_loss, take_profit, connection_id=connection_id)
 
     @_on_connection
     async def buy_stop(self, symbol: str, units: Number, price: Number, stop_loss: Optional[Number] = None, take_profit: Optional[Number] = None, *,
-                       connection_id: str = "") -> pb.Command:
+                       connection_id: str = "") -> TradeCommand:
         """Places a buy stop."""
         return await self.service.order(symbol, "buy", "stop", units, price, stop_loss, take_profit, connection_id=connection_id)
 
     @_on_connection
     async def sell_stop(self, symbol: str, units: Number, price: Number, stop_loss: Optional[Number] = None, take_profit: Optional[Number] = None, *,
-                        connection_id: str = "") -> pb.Command:
+                        connection_id: str = "") -> TradeCommand:
         """Places a sell stop."""
         return await self.service.order(symbol, "sell", "stop", units, price, stop_loss, take_profit, connection_id=connection_id)
 
     @_on_connection
     async def protect(self, position_id: str, stop_loss: Optional[Number] = None, take_profit: Optional[Number] = None, *,
-                      connection_id: str = "") -> pb.Command:
+                      connection_id: str = "") -> TradeCommand:
         """Sets the stop loss and/or take profit of a position. A value left out is not changed."""
         request = pb.ModifyPositionRequest(
             position_id=position_id,
@@ -95,7 +101,7 @@ class CTraderSugar:
         return await self.service.account.position_modify(request, connection_id=connection_id)
 
     @_on_connection
-    async def clear_protection(self, position_id: str, stop_loss: bool = True, take_profit: bool = True, *, connection_id: str = "") -> pb.Command:
+    async def clear_protection(self, position_id: str, stop_loss: bool = True, take_profit: bool = True, *, connection_id: str = "") -> TradeCommand:
         """Removes the stop loss and/or take profit of a position."""
         request = pb.ModifyPositionRequest(
             position_id=position_id,
@@ -104,7 +110,7 @@ class CTraderSugar:
         return await self.service.account.position_modify(request, connection_id=connection_id)
 
     @_on_connection
-    async def close(self, position_id: str, units: Optional[Number] = None, *, connection_id: str = "") -> pb.Command:
+    async def close(self, position_id: str, units: Optional[Number] = None, *, connection_id: str = "") -> TradeCommand:
         """Closes a position, or part of it. Without ``units`` it first reads the size of the position and then closes all of it.
 
         COMPLETED means "processing finished": read the positions to see whether the position is really gone.
@@ -124,9 +130,11 @@ class CTraderSugar:
 
         A refused close does not stop the others. After an unknown outcome nothing more is sent: the remaining results have ``sent`` False.
         Nothing raised by a close is lost: look at ``command`` and ``error`` of every result.
+        When you stop the task (Ctrl+C, a time limit, ``task.cancel()``), :class:`TradeOutcomeUnknown` is raised instead, with the results so far in ``results``.
         """
         results: List[CloseResult] = []
         stopped = False
+        stop: Optional[TradeOutcomeUnknown] = None
         for position in await self.service.positions(symbol, connection_id=connection_id):
             request_id = _request_id("")
             if stopped:
@@ -139,9 +147,18 @@ class CTraderSugar:
             except ApiException as error:
                 results.append(CloseResult(position.id, request_id, error.code != "POSITION_QUANTITY_UNAVAILABLE", None, error))
                 stopped = isinstance(error, TradeOutcomeUnknown)
+                if isinstance(error, TradeOutcomeUnknown) and error.stopped:
+                    stop = error
+            except Exception as error:  # whatever it is, the earlier results must not be lost
+                failure = ApiException("INTERNAL", f"{type(error).__name__}: {error}", grpc.StatusCode.INTERNAL, client_request_id=request_id)
+                results.append(CloseResult(position.id, request_id, False, None, failure))
+                stopped = True
+        if stop is not None:
+            stop.results = results
+            raise stop
         return results
 
-    async def _close_whole(self, position: pb.Position, request_id: str, connection_id: str) -> pb.Command:
+    async def _close_whole(self, position: pb.Position, request_id: str, connection_id: str) -> TradeCommand:
         size = to_decimal(position.quantity)
         if size is None or size <= 0:
             raise ApiException("POSITION_QUANTITY_UNAVAILABLE", "POSITION_QUANTITY_UNAVAILABLE: " + position.id, grpc.StatusCode.FAILED_PRECONDITION,

@@ -1,15 +1,19 @@
 """Tests against an in-process fake service. Run: python -m unittest discover -s tests -v"""
 import asyncio
 import contextlib
+import copy
 import gc
 import io
 import os
+import pickle
+import signal
+import subprocess
 import sys
+import threading
 import unittest
 from decimal import Decimal
 from unittest import mock
 import http.server
-import threading
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -192,8 +196,8 @@ class SignInTests(FakeServiceTest):
 
     async def test_a_closed_account_is_not_opened_again(self):
         await self.account.close()
-        with self.assertRaises(RuntimeError):
-            await self.account.symbols()
+        for call in (self.account.symbols(), self.account.connect("42"), self.account.disconnect(), self.sugar.close("p1"), trades(self.account)["OrderSend"]()):
+            self.assertEqual("ACCOUNT_CLOSED", (await self.refused(call)).code)
 
 
 class ReadTests(FakeServiceTest):
@@ -360,7 +364,7 @@ class TradeTests(FakeServiceTest):
                 self.assertEqual(final, (await self.service.wait_for_result(first, 5, poll_interval=0.001)).state)
         self.state.calls = {}
         done = pb.Command(client_request_id="request-1", operation="OrderSend", state=pb.REJECTED)
-        self.assertIs(done, await self.service.wait_for_result(done))
+        self.assertIs(done, (await self.service.wait_for_result(done)).message)
         self.assertEqual({}, self.state.calls)
 
     async def test_wait_for_result_never_claims_success(self):
@@ -674,6 +678,62 @@ class StreamTests(FakeServiceTest):
                 self.assertEqual(failure[0], (await self.refused(asyncio.wait_for(self.first(self.account.on_quotes(["7"])), 5))).status_code)
                 self.assertEqual(1, len(self.state.stream_failures))
 
+    async def test_a_slow_loop_gets_the_newest_prices(self):
+        self.state.burst, got = 200, []
+        async with self.account.on_quotes(["7", "8"]) as stream:
+            got.append(await stream.__anext__())
+            for _ in range(100):  # the loop of the caller is busy until all 400 events have arrived
+                await asyncio.sleep(0.2)
+                if [e.quote.timestamp_ms for e in list(stream._feed.waiting.values())[-2:]] == [199, 199]:
+                    break
+            got += [await stream.__anext__(), await stream.__anext__()]
+        self.assertEqual([("7", 0), ("7", 199), ("8", 199)], [(e.quote.symbol_id, e.quote.timestamp_ms) for e in got])
+        async with self.account.on_account() as stream:
+            await stream.__anext__()
+            for _ in range(100):
+                await asyncio.sleep(0.2)
+                if max([e.sequence for e in stream._feed.waiting.values()], default=0) > 10:
+                    break
+            self.assertEqual(1, len(stream._feed.waiting))
+            self.assertGreater((await stream.__anext__()).sequence, 10)
+
+    async def test_stop_ends_the_loop_quietly_from_anywhere(self):
+        loop = asyncio.get_running_loop()
+        for name, stopper in (("a task", lambda s: loop.call_later(0.2, s.stop)), ("a thread", lambda s: threading.Timer(0.2, s.stop).start()),
+                              ("a close in another task", lambda s: loop.call_later(0.2, lambda: asyncio.ensure_future(s.aclose()))), ("before", lambda s: s.stop())):
+            for endless in (True, False):
+                with self.subTest(by=name, endless=endless):
+                    stream = self.account.on_account() if endless else self.account.on_quotes(["quiet"])
+                    stopper(stream)
+
+                    async def read():
+                        async for _ in stream:
+                            pass
+                    await asyncio.wait_for(read(), 5)
+                    with self.assertRaises(StopAsyncIteration):
+                        await stream.__anext__()
+                    await stream.aclose()
+        self.assertEqual(set(), self.account._open_streams)
+
+    async def test_stop_works_in_a_signal_handler(self):
+        stream = self.account.on_account()
+        before = signal.signal(signal.SIGINT, lambda *_: stream.stop())
+        try:
+            asyncio.get_running_loop().call_later(0.2, signal.raise_signal, signal.SIGINT)
+            async for _ in stream:
+                pass
+        finally:
+            signal.signal(signal.SIGINT, before)
+
+    async def test_a_forgotten_stream_ends_by_itself(self):
+        async for _ in self.account.on_account():
+            break
+        for _ in range(100):
+            if not self.account._open_streams:
+                break
+            await asyncio.sleep(0.01)
+        self.assertEqual(set(), self.account._open_streams)
+
     async def test_a_failing_callback_does_not_stop_the_stream(self):
         def broken(name, reason):
             raise RuntimeError("a mistake of the caller")
@@ -729,7 +789,7 @@ class StreamTests(FakeServiceTest):
             await asyncio.sleep(0.01)
         await asyncio.sleep(0.2)
         await self.account.close()
-        self.assertEqual("CANCELLED", (await self.refused(asyncio.wait_for(task, 5))).code)
+        self.assertEqual("ACCOUNT_CLOSED", (await self.refused(asyncio.wait_for(task, 5))).code)
 
     async def test_close_after_a_stream_closes_the_socket(self):
         for how in ("left", "cancelled", "reconnected"):
@@ -814,14 +874,16 @@ class ConnectionTests(FakeServiceTest):
             "OrderSend": self.sugar.buy_market("EURUSD", 1), "PositionClose": self.sugar.close("p1"), "PositionModify": self.sugar.protect("p1", 1),
             "OrderCancel": self.account.order_cancel(pb.CancelOrderRequest(order_id="1")), "OrderModify": self.account.order_modify(pb.ModifyOrderRequest(order_id="1")),
             "AccountSummary": self.service.balance(), "Quote": self.service.quote("EURUSD"), "OpenedOrders": self.service.positions("EURUSD"),
-            "Disconnect": self.account.disconnect(), "GetCommand": self.account.get_command("OrderSend", "request-1")}
-        stream = self.account.on_quotes(["7"])
+            "GetCommand": self.account.get_command("OrderSend", "request-1")}
+        stream, disconnect = self.account.on_quotes(["7"]), self.account.disconnect()
         await self.account.connect("43")
         for name, call in prepared.items():
             await call
             self.assertEqual(first, self.state.metadata[name]["id"], name)
         await StreamTests.first(self, stream)
         self.assertEqual(first, self.state.metadata["OnQuotes"]["id"])
+        await disconnect
+        self.assertEqual(first, self.state.metadata["Disconnect"]["id"])
 
     async def test_close_all_stays_on_its_connection(self):
         first = await self.two()
@@ -903,7 +965,399 @@ class ConnectionTests(FakeServiceTest):
         self.assertEqual((1000, 1000, "7"), (self.state.requests["History"].limit, self.state.requests["Bars"].limit, self.state.requests["Bars"].symbol_id))
 
 
+class ReusedIdTests(FakeServiceTest):
+    """One id, disconnected and opened again for another account."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        await self.account.close()
+        self.account = CTraderAccount("key-1", self.address, GUID)
+        self.service = CTraderService(self.account)
+        self.sugar = CTraderSugar(self.service)
+        await self.account.connect("42", "grant-1")
+
+    async def test_the_symbol_list_is_read_again(self):
+        await self.sugar.buy_market("EURUSD", 1)
+        await self.account.disconnect()
+        await self.account.connect("43")
+        await self.sugar.buy_market("EURUSD", 1)
+        self.assertEqual((GUID, "41", 2), (self.account.id, self.state.requests["OrderSend"].symbol_id, self.state.count("Symbols")))
+        await self.account.connect("43")  # also after a connect alone
+        await self.service.symbol("EURUSD")
+        self.assertEqual(3, self.state.count("Symbols"))
+
+    async def test_nothing_started_before_goes_to_the_new_account(self):
+        prepared = [self.sugar.buy_market("EURUSD", 1), self.sugar.close("p1"), self.sugar.close_all(), self.account.symbols(), self.service.balance(),
+                    self.sugar.buy_market_and_wait("EURUSD", 1), self.account.get_command("OrderSend", "request-1"), self.account.disconnect()]
+        stream = self.account.on_quotes(["7"])
+        await self.account.disconnect()
+        await self.account.connect("43")
+        self.state.calls = {}
+        for call in prepared:
+            e = await self.refused(call)
+            self.assertEqual(("CONNECTION_REPLACED", GUID), (e.code, e.connection_id))
+        self.assertEqual("CONNECTION_REPLACED", (await self.refused(StreamTests.first(self, stream))).code)
+        self.assertEqual({}, self.state.calls)
+
+    async def test_a_running_stream_does_not_move_to_the_new_account(self):
+        seen = 0
+
+        async def read():
+            nonlocal seen
+            async for _ in self.account.on_quotes(["7"]):
+                seen += 1
+                if seen == 1:
+                    await self.account.disconnect()
+                    await self.account.connect("43")
+        self.assertEqual("CONNECTION_REPLACED", (await self.refused(asyncio.wait_for(read(), 5))).code)
+        self.assertEqual(1, self.state.count("OnQuotes"))
+
+    async def test_calls_wait_while_the_id_is_being_opened_for_another_account(self):
+        gate, real = asyncio.Event(), fake.Connection.Connect
+
+        async def slow(servicer, request, context):
+            await gate.wait()
+            return await real(servicer, request, context)
+        with mock.patch.object(fake.Connection, "Connect", slow):
+            server, address = await fake.start(self.state)
+            async with CTraderAccount("k", address, GUID) as account:
+                for fails in (True, False):
+                    gate.set()
+                    await account.connect("42", "grant-1")
+                    gate.clear()
+                    order = asyncio.ensure_future(trades(account)["OrderSend"]())
+                    await asyncio.wait((order,), timeout=0)
+                    self.state.connect_failure = (grpc.StatusCode.ALREADY_EXISTS, "CONNECTION_ID_IN_USE: no") if fails else None
+                    before, connect = self.state.count("OrderSend"), asyncio.ensure_future(account.connect("43"))
+                    await asyncio.sleep(0.1)
+                    late = asyncio.ensure_future(account.order_send(pb.PlaceOrderRequest(symbol_id="7", side="buy", type="market", quantity=dec(1)),
+                                                                    connection_id=account._pin(GUID)))
+                    await asyncio.sleep(0.1)
+                    self.assertFalse(late.done())
+                    gate.set()
+                    await asyncio.wait((connect, late, order))
+                    if fails:
+                        self.assertIsNone(late.exception())
+                        self.assertEqual("CONNECTION_ID_IN_USE", connect.exception().code)
+                    else:
+                        self.assertEqual("CONNECTION_REPLACED", late.exception().code)
+                    self.assertLessEqual(self.state.count("OrderSend") - before, 2)
+            await server.stop(None)
+
+    async def test_a_refused_connect_keeps_the_ids_that_were_there(self):
+        self.state.connect_failure = grpc.StatusCode.ALREADY_EXISTS, "CONNECTION_ID_IN_USE: no"
+        e = await self.refused(self.account.connect("43"))
+        self.assertEqual((GUID, (GUID,)), (e.connection_id, self.account.connection_ids))
+        self.assertEqual([], await self.account.disconnect_all())
+        self.assertEqual([GUID], self.state.disconnected)
+
+
+class BillingTests(FakeServiceTest):
+    async def test_a_lost_connect_survives_a_refused_repeat(self):
+        await self.account.authenticate(pb.AuthenticationRequest())
+        self.state.connect_failure = grpc.StatusCode.UNAVAILABLE, ""
+        lost = (await self.refused(self.account.connect("42"))).connection_id
+        self.state.connect_failure = grpc.StatusCode.RESOURCE_EXHAUSTED, "AUTHORITY_BUSY: wait"
+        e = await self.refused(self.account.connect("42"))
+        self.assertEqual((lost, (lost,)), (e.connection_id, self.account.connection_ids))
+        await self.account.connect("42")
+        self.assertEqual((lost, (lost,)), (self.account.id, self.account.connection_ids))
+
+    async def test_disconnect_all_goes_on_after_errors(self):
+        ids = []
+        for n in range(4):
+            await self.account.connect("42", "grant-1")
+            ids.append(self.account.id)
+        self.state.disconnect_failures = {ids[0]: (grpc.StatusCode.NOT_FOUND, "TERMINAL_INSTANCE_NOT_FOUND: gone"), ids[1]: (grpc.StatusCode.UNAVAILABLE, ""),
+                                          ids[2]: (grpc.StatusCode.PERMISSION_DENIED, "API_KEY_READ_ONLY: no")}
+        self.assertEqual([ids[1], ids[2]], await self.account.disconnect_all())
+        self.assertEqual((set(ids), (ids[1], ids[2])), (set(self.state.disconnected), self.account.connection_ids))
+        self.state.disconnect_failures = {}
+        self.assertEqual([], await self.account.disconnect_all())
+        self.assertEqual([], await self.account.disconnect_all())
+
+    async def test_disconnect_works_in_a_task_that_is_cancelled(self):
+        for how in ("disconnect", "disconnect_all"):
+            for when in ("before", "meanwhile", "twice"):
+                with self.subTest(how=how, when=when):
+                    await self.account.connect("42", "grant-1")
+                    self.state.disconnected, self.state.disconnect_delay = [], 0.2
+
+                    async def work():
+                        if when == "before":
+                            asyncio.current_task().cancel()
+                        await getattr(self.account, how)()
+                    task = asyncio.ensure_future(work())
+                    if when != "before":
+                        for _ in range(1 if when == "meanwhile" else 2):
+                            await asyncio.sleep(0.05)
+                            task.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await task
+                    self.assertEqual(([self.account.id], ()), (self.state.disconnected, self.account.connection_ids))
+
+    async def test_disconnect_has_a_short_limit(self):
+        await self.account.connect("42", "grant-1")
+        self.state.disconnect_delay = 30
+        with mock.patch.object(account_module, "_DISCONNECT_LIMIT", 0.3):
+            self.assertEqual([self.account.id], await asyncio.wait_for(self.account.disconnect_all(), 3))
+
+
+class StopTests(FakeServiceTest):
+    """Stopping wins: a cancel is never swallowed."""
+
+    async def test_close_all_raises_with_the_results_so_far(self):
+        real, sent = self.account.position_close, []
+
+        async def slow_second(*args, **kwargs):
+            sent.append(1)
+            self.state.trade_delay = 5 if len(sent) == 2 else 0
+            return await real(*args, **kwargs)
+        self.state.opened, self.state.calls = [pb.Position(id="p3", symbol_id="7", quantity=dec(1))], {"OrderSend": 1}
+        for how in ("cancel", "wait_for"):
+            self.account.position_close, self.state.trade_delay, sent[:] = slow_second, 0, []
+            if how == "cancel":
+                task = asyncio.ensure_future(self.sugar.close_all())
+                while len(sent) < 2:
+                    await asyncio.sleep(0.01)
+                await asyncio.sleep(0.2)
+                task.cancel()
+                e = await self.refused(task, TradeOutcomeUnknown)
+            else:
+                e = await self.refused(asyncio.wait_for(self.sugar.close_all(), 0.7), TradeOutcomeUnknown)
+            self.assertTrue(e.stopped)
+            self.assertEqual([("p1", True), ("p2", True), ("p3", False)], [(r.position_id, r.sent) for r in e.results])
+            self.assertEqual((None, e), (e.results[0].error, e.results[1].error))
+
+    async def test_a_stopped_loop_opens_nothing_more_even_if_it_swallows_errors(self):
+        if sys.version_info < (3, 11):
+            self.skipTest("Python 3.10 does not tell whether a task was asked to stop")
+        self.state.trade_delay = 0.3
+
+        finished = []
+
+        async def bot():
+            while not finished:
+                with contextlib.suppress(ApiException):
+                    await self.sugar.close_all()
+                with contextlib.suppress(ApiException):
+                    await self.sugar.buy_market("EURUSD", 1)
+        for operation in ("PositionClose", "OrderSend"):
+            self.state.calls = {}
+            task = asyncio.ensure_future(bot())
+            while not self.state.count(operation) and not task.done():
+                await asyncio.sleep(0.01)
+            task.cancel()
+            orders = self.state.count("OrderSend")
+            await asyncio.wait((task,), timeout=5)
+            finished.append(True)
+            await asyncio.wait((task,), timeout=5)
+            self.assertTrue(task.cancelled())
+            finished.clear()
+            self.assertEqual(orders, self.state.count("OrderSend"))
+
+    async def test_after_a_time_limit_trading_goes_on_and_closing_always_works(self):
+        self.state.trade_delay = 1.0
+        await self.refused(asyncio.wait_for(self.sugar.buy_market("EURUSD", 1), 0.3), TradeOutcomeUnknown)
+        self.state.trade_delay = 0
+        self.assertEqual(pb.SUBMITTED, (await self.sugar.buy_market("EURUSD", 1)).state)
+
+        async def stopped():
+            try:
+                await asyncio.sleep(60)
+            finally:
+                await self.sugar.close("p1")
+        task = asyncio.ensure_future(stopped())
+        await asyncio.sleep(0.05)
+        task.cancel()
+        await asyncio.wait((task,))
+        self.assertEqual(1, self.state.count("PositionClose"))
+
+    async def test_no_internal_error_hides_the_request_id(self):
+        self.state.command_state = pb.SUBMITTED
+        for how in ("close", "bug"):
+            async with CTraderAccount("k", self.address) as account:
+                service = CTraderService(account)
+                task = asyncio.ensure_future(service.market_order_and_wait("EURUSD", "buy", 1, 10, poll_interval=0.05))
+                self.state.calls.pop("GetCommand", None)
+                while not self.state.count("GetCommand") and not task.done():
+                    await asyncio.sleep(0.01)
+                if how == "close":
+                    await account.close()
+                else:
+                    account.get_command = None  # a mistake inside the helper
+                e = await self.refused(task, TradeOutcomeUnknown)
+                self.assertEqual((self.state.requests["OrderSend"].client_request_id, False), (e.client_request_id, e.stopped))
+
+    async def test_exceptions_survive_copy_and_pickle(self):
+        await self.sign_in()
+        self.state.trade_failure = grpc.StatusCode.UNAVAILABLE
+        lost = await self.refused(self.sugar.buy_market("EURUSD", 1), TradeOutcomeUnknown)
+        lost.results = await self.service.positions()
+        refusal = await self.refused(self.service.symbol("NOPE"))
+        for error in (lost, refusal):
+            for other in (copy.copy(error), pickle.loads(pickle.dumps(error))):
+                self.assertEqual((type(error), str(error)), (type(other), str(other)))
+                for field in ("code", "message", "status_code", "client_request_id", "connection_id") + (("operation", "stopped", "results") if error is lost else ()):
+                    self.assertEqual(getattr(error, field), getattr(other, field), field)
+        self.state.trade_failure = None
+        command = await self.sugar.buy_market("EURUSD", 1)
+        self.assertEqual(command, pickle.loads(pickle.dumps(command)))
+        self.assertEqual(command.message, pickle.loads(pickle.dumps(command.message)))
+
+    async def test_nothing_printed_shows_a_secret(self):
+        await self.sign_in()
+        command = await self.sugar.buy_market("EURUSD", 1)
+        self.state.trade_failure = grpc.StatusCode.UNAVAILABLE
+        lost = await self.refused(self.sugar.buy_market("EURUSD", 1), TradeOutcomeUnknown)
+        stream = self.account.on_quotes(["7"])
+        await stream.__anext__()
+        for thing in (self.account, self.service, self.sugar, stream, lost, command, await self.refused(self.service.symbol("NOPE"))):
+            for text in (repr(thing), str(thing), "%s" % (thing,)):
+                for secret in (self.account.api_key, self.account.id, self.account.grant_id):
+                    self.assertNotIn(secret, text)
+        await stream.aclose()
+
+
+class NettingTests(FakeServiceTest):
+    async def test_the_result_says_what_the_order_did(self):
+        order = self.service.market_order_and_wait
+        for before, side, units, after, is_new, filled in (
+                (("buy", 0), "buy", 1000, ("buy", 1000), True, 1000), (("buy", 5000), "buy", 1000, ("buy", 6000), False, 1000), (("buy", 1000), "sell", 3000, ("sell", 2000), False, None),
+                (("buy", 1000), "sell", 600, ("buy", 400), False, None)):
+                # (somebody else trading at the same time: see the example test below)
+            self.state.netting = before
+            result = await order("EURUSD", side, units, poll_interval=0.01)
+            self.assertEqual((after, "net", is_new, filled), (self.state.netting, result.position.id, result.is_new, result.filled))
+
+    async def test_the_example_does_not_start_with_an_open_position(self):
+        self.state.netting = ("buy", 5000)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            await __import__("trading").run(self.account)
+        self.assertIn("Nothing was sent", out.getvalue())
+        self.assertEqual((0, 0, 0), tuple(self.state.count(n) for n in ("OrderSend", "PositionClose", "PositionModify")))
+
+    async def test_the_example_leaves_units_that_were_added_later(self):
+        self.state.netting, real = ("buy", 0), CTraderAccount.position_modify
+
+        async def somebody_adds(account, *args, **kwargs):
+            answer = await real(account, *args, **kwargs)
+            self.state.netting = ("buy", 6000)
+            return answer
+        with mock.patch.object(CTraderAccount, "position_modify", somebody_adds), contextlib.redirect_stdout(io.StringIO()):
+            await __import__("trading").run(self.account)
+        self.assertEqual("1000", self.state.requests["PositionClose"].quantity.value)
+
+    async def test_the_example_closes_only_its_own_units(self):
+        self.state.netting, real = ("buy", 0), fake.Trading.OrderSend
+
+        async def somebody_else_first(servicer, request, context):
+            self.state.netting = ("buy", 5000)
+            return await real(servicer, request, context)
+        self.state.trade_state = pb.COMPLETED
+        with mock.patch.object(fake.Trading, "OrderSend", somebody_else_first):
+            server, address = await fake.start(self.state)
+            out = io.StringIO()
+            async with CTraderAccount("k", address) as account:
+                with contextlib.redirect_stdout(out):
+                    await __import__("trading").run(account)
+            await server.stop(None)
+        self.assertNotIn("PositionModify", self.state.calls)
+        self.assertLessEqual(int(self.state.requests["PositionClose"].quantity.value) if "PositionClose" in self.state.requests else 0, 1000)
+        self.assertIn("WARNING: position net may still be open", out.getvalue())
+
+
+class RequestIdTests(FakeServiceTest):
+    async def test_one_request_id_on_two_connections(self):
+        await self.sign_in()
+        first_id = self.account.id
+        first = await self.service.order("EURUSD", "buy", "limit", 1, 1, client_request_id="signal-1")
+        await self.account.connect("43")
+        second = await self.service.order("EURUSD", "buy", "market", 1, client_request_id="signal-1")
+        self.assertEqual((first_id, self.account.id), (first.connection_id, second.connection_id))
+        for command, connection in ((first, first_id), (second, self.account.id)):
+            await self.service.resolve_outcome(command, 2)
+            stored = await self.account.get_command("OrderSend", "signal-1", connection_id=connection)
+            self.assertEqual(connection, stored.connection_id)
+        # the first is a resting limit order, the second is not: the types are not mixed up
+        self.state.calls = {}
+        self.assertEqual(pb.SUBMITTED, (await self.service.wait_for_result(first)).state)
+        self.assertEqual({}, self.state.calls)
+        for unclear in (lambda: self.service.wait_for("OrderSend", "signal-1"), lambda: self.service.wait_for_result(second.message), lambda: self.service.resolve_outcome(second.message)):
+            with self.assertRaises(ApiException) as caught:
+                await unclear()
+            self.assertEqual(("AMBIGUOUS_REQUEST_ID", "signal-1"), (caught.exception.code, caught.exception.client_request_id))
+        await self.service.wait_for("OrderSend", "signal-1", connection_id=self.account.id)
+        self.assertEqual(self.account.id, self.state.metadata["GetCommand"]["id"])
+
+
+class LoopTests(unittest.TestCase):
+    def setUp(self):
+        self.state = None
+        self.ready, self.done = threading.Event(), threading.Event()
+        self.thread = threading.Thread(target=lambda: asyncio.run(self.serve()))
+        self.thread.start()
+        self.ready.wait(10)
+
+    def tearDown(self):
+        self.done.set()
+        self.thread.join(10)
+
+    async def serve(self):
+        self.state = fake.State()
+        server, self.address = await fake.start(self.state)
+        self.ready.set()
+        while not self.done.is_set():
+            await asyncio.sleep(0.02)
+        await server.stop(None)
+
+    def test_a_second_run_works(self):
+        account = CTraderAccount("k", self.address)
+        asyncio.run(account.connect("42", "grant-1"))
+        self.assertEqual(Decimal("10000.12345678"), asyncio.run(CTraderService(account).balance()))
+        self.assertEqual(pb.SUBMITTED, asyncio.run(CTraderSugar(account).buy_market("EURUSD", 1)).state)
+        self.assertEqual([], asyncio.run(account.disconnect_all()))
+        asyncio.run(account.close())
+        self.assertEqual(1, self.state.count("OrderSend"))
+
+    def test_another_running_loop_is_refused_before_anything_is_sent(self):
+        account = CTraderAccount("k", self.address)
+
+        async def main():
+            await account.connect("42", "grant-1")
+            seen = []
+
+            def other():
+                for call in (lambda: account.disconnect(), lambda: trades(account)["OrderSend"](), lambda: account.account_summary(), lambda: account.disconnect_all()):
+                    try:
+                        seen.append(asyncio.run(self.wrap(call)))
+                    except ApiException as error:
+                        seen.append(error.code)
+            await asyncio.to_thread(other)
+            await account.close()
+            return seen
+        seen = asyncio.run(main())
+        self.assertEqual(["WRONG_EVENT_LOOP"] * 3 + [[account.id]], seen)
+        self.assertEqual((0, 0), (self.state.count("Disconnect"), self.state.count("OrderSend")))
+
+    @staticmethod
+    async def wrap(call):
+        return await call()
+
+
 class ValueTests(unittest.TestCase):
+    def test_time_limits_are_checked(self):
+        for bad in (0, -1, float("inf"), float("nan"), 86_401, 10 ** 12):
+            for name in ("call_timeout", "stream_silence_timeout"):
+                with self.assertRaises(ValueError):
+                    CTraderAccount("k", **{name: bad})
+                with self.assertRaises(ValueError):
+                    setattr(CTraderAccount("k"), name, bad)
+        for bad in ("5", None, True):
+            with self.assertRaises(TypeError):
+                CTraderAccount("k", call_timeout=bad)
+
     def test_reasons(self):
         for detail, reason in (("A_B: text", "A_B"), ("REAUTHENTICATION_REQUIRED", "REAUTHENTICATION_REQUIRED"), ("HTTP_401", "HTTP_401"), ("RATE_LIMITED", "RATE_LIMITED"),
                                ("AB: x", None), ("Two words", None), ("two_words", None), ("A B: x", None), ("", None), ("ABC\n", None), ("ABC: a\nb", "ABC")):
@@ -931,6 +1385,10 @@ class ValueTests(unittest.TestCase):
 
 class ExampleTests(FakeServiceTest):
     """The examples run from start to end against the fake service."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.state.no_eurusd = True
 
     async def run_example(self, name):
         await self.sign_in()
@@ -962,7 +1420,64 @@ class ExampleTests(FakeServiceTest):
 
     async def test_trading_warns_when_no_position_is_found(self):
         self.state.opened = []
-        self.assertIn("WARNING: no position was found", await self.run_example("trading"))
+        self.assertIn("WARNING: a position may still be open", await self.run_example("trading"))
+
+    async def test_trading_closes_or_warns_after_every_failure(self):
+        refused, down = (grpc.StatusCode.FAILED_PRECONDITION, "RATE_LIMITED"), (grpc.StatusCode.UNAVAILABLE, "")
+        real = CTraderAccount.position_modify
+        sleep = asyncio.sleep
+        for name, closed in (("protect refused", True), ("protect lost", True), ("close refused", False), ("close lost, still open", False), ("reads fail before the close", False)):
+            with self.subTest(failure=name):
+                self.state.command_position, self.state.calls, self.state.close_failures, self.state.read_failures = "p9", {}, [], []
+
+                async def modify(account, *args, **kwargs):
+                    if name == "reads fail before the close":
+                        self.state.read_failures = [down] * 500
+                    if name.startswith("protect"):
+                        self.state.trade_failure, self.state.trade_detail = refused if name == "protect refused" else down
+                    try:
+                        return await real(account, *args, **kwargs)
+                    finally:
+                        self.state.trade_failure = None
+                if name.startswith("close"):
+                    self.state.close_failures = [refused if name == "close refused" else down]
+                with mock.patch.object(CTraderAccount, "position_modify", modify), mock.patch.object(asyncio, "sleep", lambda s, *a: sleep(min(s, 0.01))):
+                    if "still open" in name or name == "close refused":
+                        with mock.patch.object(fake.Account, "OpenedOrders", fake.Account.OpenedOrders):
+                            self.state.opened = None
+                            out = await self.example_with_open_position()
+                    else:
+                        out = await self.run_example("trading")
+                self.assertEqual(1, self.state.count("OrderSend"))
+                self.assertLessEqual(self.state.count("PositionClose"), 1)
+                self.assertIn("the position is closed" if closed else "WARNING: position p9 may still be open", out)
+
+    async def example_with_open_position(self):
+        """The close does not work: the position stays in the list."""
+        real = fake.State.saw
+
+        async def saw(state, method, request, context):
+            await real(state, method, request, context)
+            if method == "OpenedOrders" and "PositionClose" in state.requests:
+                state.requests["PositionClose"].position_id = "other"
+        with mock.patch.object(fake.State, "saw", saw):
+            return await self.run_example("trading")
+
+    async def test_trading_stopped_while_protecting_closes_the_position(self):
+        self.state.command_position, real = "p9", CTraderAccount.position_modify
+        tasks = []
+
+        async def stopped(account, *args, **kwargs):
+            self.state.trade_delay = 0.5
+            asyncio.get_running_loop().call_later(0.1, lambda: (setattr(self.state, "trade_delay", 0), tasks[0].cancel()))
+            return await real(account, *args, **kwargs)
+        out = io.StringIO()
+        with mock.patch.object(CTraderAccount, "position_modify", stopped), contextlib.redirect_stdout(out):
+            tasks.append(asyncio.ensure_future(__import__("trading").run(self.account)))
+            with self.assertRaises((asyncio.CancelledError, TradeOutcomeUnknown)):
+                await tasks[0]
+        self.assertEqual(1, self.state.count("PositionClose"))
+        self.assertIn("the position is closed", out.getvalue())
 
     async def test_the_examples_disconnect_also_after_an_error(self):
         sign_in = __import__("sign_in")
@@ -974,6 +1489,18 @@ class ExampleTests(FakeServiceTest):
             with self.assertRaises(RuntimeError):
                 await sign_in.session(broken, self.account)
             self.assertEqual((1, ()), (self.state.count("Disconnect"), self.account.connection_ids))
+
+            async def endless(account):
+                await asyncio.sleep(60)
+            task = asyncio.ensure_future(sign_in.session(endless, self.account))
+            while not self.account.connection_ids:
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.1)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            self.assertEqual((2, ()), (self.state.count("Disconnect"), self.account.connection_ids))
+            self.state.calls["Disconnect"] = 1
             self.assertEqual("", self.state.requests["Authenticate"].refresh_token)
             self.state.connect_failure = grpc.StatusCode.UNAVAILABLE, ""
             with self.assertRaises(ApiException):
@@ -986,7 +1513,15 @@ class ExampleTests(FakeServiceTest):
     async def test_trading_does_not_send_a_lost_order_again(self):
         self.state.trade_failure = grpc.StatusCode.UNAVAILABLE
         self.state.command_failures = [(grpc.StatusCode.NOT_FOUND, "Command not found.")] * 99
-        self.assertIn("outcome: no record", await self.run_example("trading"))
+        self.state.opened = []
+        with self.assertRaises(TradeOutcomeUnknown):
+            buffer = io.StringIO()
+            with contextlib.redirect_stdout(buffer):
+                await self.sign_in()
+                await __import__("trading").run(self.account)
+        out = buffer.getvalue()
+        self.assertIn("outcome: no record", out)
+        self.assertIn("WARNING: a position may still be open", out)
         self.assertEqual((1, 0), (self.state.count("OrderSend"), self.state.count("PositionClose")))
 
 
@@ -1049,6 +1584,23 @@ class BrowserSignInTests(FakeServiceTest):
         sign_in = CTraderSignIn("", "s")
         await self.refused(self.account.complete_browser_sign_in(sign_in, 0, transport=Rest((503, ""))))
         self.assertEqual([], await self.account.complete_browser_sign_in(sign_in, transport=Rest(done)))
+
+    async def test_a_body_that_never_ends_does_not_stretch_the_wait(self):
+        async def drip(reader, writer):
+            with contextlib.suppress(ConnectionError):
+                await reader.readuntil(b"\r\n\r\n")
+                writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n")
+                while True:
+                    writer.write(b" ")
+                    await writer.drain()
+                    await asyncio.sleep(0.1)
+        server = await asyncio.start_server(drip, "127.0.0.1", 0)
+        async with CTraderAccount("key-1", "http://127.0.0.1:%d" % server.sockets[0].getsockname()[1], call_timeout=1.0) as account:
+            started = asyncio.get_running_loop().time()
+            self.assertEqual("UNAVAILABLE", (await self.refused(account.begin_browser_sign_in())).code)
+            self.assertEqual("UNAVAILABLE", (await self.refused(account.complete_browser_sign_in(CTraderSignIn("", "s"), 1, poll_interval=0.5))).code)
+            self.assertLess(asyncio.get_running_loop().time() - started, 6)
+        server.close()
 
     async def test_a_server_that_never_answers_does_not_stretch_the_wait(self):
         async with Proxy("http://127.0.0.1:%s" % self.address.split(":")[-1]) as proxy:

@@ -7,11 +7,11 @@ Read accounts, stream prices and trade on CTrader from Python. You talk to the M
 > **Demo accounts only for now.** The production service currently accepts CTrader demo accounts, not live ones.
 
 > **Money warning.** An open connection is billed until you disconnect it. The first hour is the minimum. Closing the program does not stop it.
-> Always call `disconnect` in a `finally` block.
+> Always call `disconnect_all` in a `finally` block.
 
 ## Install
 
-Python 3.10 or newer. Install from this repository:
+Python 3.11 or newer. Install from this repository:
 
 ```bash
 pip install "git+https://github.com/MetaRPC/PyCTrader.git#subdirectory=package"
@@ -45,8 +45,9 @@ async def main():
             summary = await account.account_summary()
             print(to_decimal(summary.balance), summary.currency)
         finally:
-            for connection_id in account.connection_ids:  # stops the billing, also after an error
-                await account.disconnect(connection_id=connection_id)
+            failed = await account.disconnect_all()  # stops the billing, also after an error or Ctrl+C
+            if failed:
+                print("WARNING: a connection may still be open and billed. Check https://mrpc.pro/my")
 
 asyncio.run(main())
 ```
@@ -74,6 +75,11 @@ They read `MRPC_API_KEY` and
 `CTRADER_ACCESS_TOKEN`. Without the token they use your browser.
 They show your accounts, let you choose a demo account and always disconnect.
 
+**Ctrl+C.** `asyncio.run` turns Ctrl+C into a cancel, and your `finally` blocks run. The examples do the same for SIGTERM.
+No new order is sent after that, the trading example tries once to close what it opened, the connection is closed, and you get a warning if a position
+or a connection may still be open. Python does not run `finally` blocks when the process is killed (SIGKILL, task manager), and by default not on SIGTERM:
+copy the signal handling of [sign_in.py](examples/sign_in.py) into a program that runs as a service.
+
 ## Three layers
 
 | Class | Use it for |
@@ -89,12 +95,16 @@ They show your accounts, let you choose a demo account and always disconnect.
 - **Use `decimal.Decimal` or `int` for numbers.** A `float` is refused.
 - **A trading call is sent exactly once.** If its answer is lost you get `TradeOutcomeUnknown`. Call `resolve_outcome` and check your positions. Do not send the order again blindly.
 - **`SUBMITTED` means "sent, result not known yet".** Call `wait_for_result` before you use a position id.
+- **A cancelled task never loses a trade.** Cancelling (Ctrl+C, `asyncio.timeout`) while a trade is being sent raises `TradeOutcomeUnknown` with `stopped` True. Raise it again in your loop: a stopped program must not go on trading.
+- **On an account that nets positions, an order can change an older position.** Then `is_new` is False. Close only the `filled` units, and leave its stop alone.
 - **`COMPLETED` means "processing finished", not "fully filled".** Check the size of the position.
 - A refused trade is an answer, not an exception: its state is `REJECTED` and `error_code` says why.
 - cTrader does not accept a stop loss or take profit on a market order. Open the position, then call `protect`.
 - A refresh token passed to `authenticate_with_tokens` is used up. Pass only the access token, or keep `grant_id` and connect with it.
 - Connecting again does not close the earlier connection. `connection_ids` lists the open ones.
 - Every call stays on the connection that was current when you made it.
+- Use one account object in one event loop.
+- A slow loop gets the newest prices and lists of a stream, not a queue of old ones.
 - Reads are retried up to twice when the service is briefly unavailable. Streams subscribe again by themselves until you stop them.
 - Errors are `ApiException`. Its `code` holds a stable reason such as `TERMINAL_INSTANCE_NOT_FOUND`.
 

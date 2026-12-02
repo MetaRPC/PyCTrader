@@ -7,7 +7,7 @@ Python SDK for the MetaRPC CTrader API. It reads accounts, streams prices and tr
 
 !!! danger "Money warning"
     An open connection is billed until you disconnect it. The first hour is the minimum.
-    Closing the program does not stop it. Always call `disconnect` in a `finally` block.
+    Closing the program does not stop it. Always call `disconnect_all` in a `finally` block.
 
 The endpoint is `ct.mrpc.pro:443` (gRPC over TLS).
 

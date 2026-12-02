@@ -6,18 +6,51 @@ The five trading calls are `order_send`, `order_cancel`, `order_modify`, `positi
 ## Send, wait, find the position, protect, close
 
 ```python
+if await service.positions("EURUSD"):                         # an older position could be changed by the order
+    raise SystemExit("close it first")
 result = await sugar.buy_market_and_wait("EURUSD", 1000)      # sends once, then only reads
 if result.command.state in (pb.REJECTED, pb.EXPIRED_BEFORE_DISPATCH):
     print("refused:", result.command.error_code)
 elif result.position is None:
     print("WARNING: no position was found, but one may be open. Check your account.")
+elif not result.is_new:
+    print("WARNING: the order changed an older position. Do not close or protect all of it.")
 else:
     print("filled", result.filled)                            # may be less than 1000
     position_id = result.position.id
     await service.wait_for_result(await sugar.protect(position_id, stop_loss=Decimal("1.05")))
-    await service.wait_for_result(await sugar.close(position_id))
+    await service.wait_for_result(await sugar.close(position_id, result.filled))
     still_open = any(p.id == position_id for p in await service.positions())
 ```
+
+`examples/trading.py` does this with every error handled: if a step fails it still tries once to close, and it prints a warning whenever the position may be open.
+
+## Accounts that net positions
+
+Some accounts have one position per symbol. An order then adds to it, reduces it or turns it around. The result says so:
+
+| Field | Meaning |
+| :-- | :-- |
+| `is_new` | True: the order opened the position. False: it existed before |
+| `filled` | units this order added. None when nobody can tell: the order went against an older position, or somebody else traded at the same time |
+
+`close(position_id)` closes all of a position, also the units that were there before. Close `result.filled` units instead, and do not change the stop of an older position.
+
+## Stopping your program
+
+When the task is cancelled while a trade is on its way, you get `TradeOutcomeUnknown` with `stopped` True. Raise it again, so that your program really stops:
+
+```python
+while True:
+    try:
+        await sugar.buy_market("EURUSD", 1000)
+    except TradeOutcomeUnknown as lost:
+        if lost.stopped:
+            raise
+        ...
+```
+
+If it is swallowed all the same, `order_send` refuses to open anything more in that task (Python 3.11 and newer): it raises `CancelledError`. Closing is still possible.
 
 ## Command states
 
@@ -46,7 +79,7 @@ except TradeOutcomeUnknown as lost:
         ...  # no record. This alone proves nothing: check the open positions
 ```
 
-`lost.operation`, `lost.client_request_id` and `lost.connection_id` name the trade. `resolve_outcome` asks that connection, also after you connected again.
+`lost.operation`, `lost.client_request_id` and `lost.connection_id` name the trade. They survive `pickle`, so a process pool does not lose them. `resolve_outcome` asks that connection, also after you connected again.
 If the service cannot be reached in time, it raises the same `TradeOutcomeUnknown` again.
 With a trial, ask while the old connection is still open.
 
@@ -58,3 +91,4 @@ So a cancelled task ends with `TradeOutcomeUnknown` instead of `CancelledError`.
 
 Every trade carries a `client_request_id` of 8 to 100 characters (`A-Z a-z 0-9 _ -`). The SDK makes one when you give none.
 Every exception of a trading call has it. A request id protects against a second trade only on the same connection.
+If you use one request id on several connections, `wait_for` needs `connection_id`; without it you get `AMBIGUOUS_REQUEST_ID`.
