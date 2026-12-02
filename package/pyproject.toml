@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "MetaRpcCTrader"
+version = "0.1.0"
+description = "Python SDK for the MetaRPC CTrader API: accounts, quotes, history, streaming and trading over gRPC"
+authors = [{ name = "MetaRPC" }]
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+dependencies = [
+    "grpcio>=1.76.0",
+    "protobuf>=6.31.1,<8",
+]
+
+[project.urls]
+Homepage = "https://mrpc.pro"
+Source = "https://github.com/MetaRPC/PyCTrader"
+
+[tool.setuptools]
+include-package-data = true
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["MetaRpcCTrader*"]
+
+[tool.setuptools.package-data]
+"*" = ["py.typed", "*.pyi"]

@@ -1,0 +1,150 @@
+"""Top layer: one-line trading helpers. Quantities are UNITS, not lots."""
+from __future__ import annotations
+
+from typing import List, NamedTuple, Optional, Union
+
+import grpc
+
+from .. import ctrader_pb2 as pb
+from .errors import ApiException, TradeOutcomeUnknown
+from .values import Number, need_id, positive, to_decimal
+from .ctrader_account import CTraderAccount, _on_connection, _request_id
+from .ctrader_service import TradeResult, CTraderService
+
+
+class CloseResult(NamedTuple):
+    """What ``close_all`` did with one position.
+
+    ``sent`` is False when the position was not attempted. ``command`` is the answer, ``error`` the exception; both are None when not attempted.
+    """
+
+    position_id: str
+    client_request_id: str
+    sent: bool
+    command: Optional[pb.Command]
+    error: Optional[ApiException]
+
+
+class CTraderSugar:
+    """One-line trading helpers on top of :class:`CTraderService`.
+
+    Every method belongs to the connection that was current when it was called, for all its steps. Give ``connection_id`` to use another one.
+    """
+
+    def __init__(self, service: Union[CTraderService, CTraderAccount]):
+        #: The service below.
+        self.service = CTraderService(service) if isinstance(service, CTraderAccount) else service
+
+    @property
+    def id(self) -> str:
+        """The current connection id of the account."""
+        return self.service.id
+
+    @_on_connection
+    async def buy_market(self, symbol: str, units: Number, *, connection_id: str = "") -> pb.Command:
+        """Buys at market. The answer is often only SUBMITTED; :meth:`buy_market_and_wait` waits for the position."""
+        return await self.service.order(symbol, "buy", "market", units, connection_id=connection_id)
+
+    @_on_connection
+    async def sell_market(self, symbol: str, units: Number, *, connection_id: str = "") -> pb.Command:
+        """Sells at market. The answer is often only SUBMITTED; :meth:`sell_market_and_wait` waits for the position."""
+        return await self.service.order(symbol, "sell", "market", units, connection_id=connection_id)
+
+    @_on_connection
+    async def buy_market_and_wait(self, symbol: str, units: Number, timeout: float = 45.0, *, connection_id: str = "") -> TradeResult:
+        """Buys at market once, waits for the result and finds the position with its real size. See ``market_order_and_wait`` of the service."""
+        return await self.service.market_order_and_wait(symbol, "buy", units, timeout, connection_id=connection_id)
+
+    @_on_connection
+    async def sell_market_and_wait(self, symbol: str, units: Number, timeout: float = 45.0, *, connection_id: str = "") -> TradeResult:
+        """Sells at market once, waits for the result and finds the position with its real size. See ``market_order_and_wait`` of the service."""
+        return await self.service.market_order_and_wait(symbol, "sell", units, timeout, connection_id=connection_id)
+
+    @_on_connection
+    async def buy_limit(self, symbol: str, units: Number, price: Number, stop_loss: Optional[Number] = None, take_profit: Optional[Number] = None, *,
+                        connection_id: str = "") -> pb.Command:
+        """Places a buy limit."""
+        return await self.service.order(symbol, "buy", "limit", units, price, stop_loss, take_profit, connection_id=connection_id)
+
+    @_on_connection
+    async def sell_limit(self, symbol: str, units: Number, price: Number, stop_loss: Optional[Number] = None, take_profit: Optional[Number] = None, *,
+                         connection_id: str = "") -> pb.Command:
+        """Places a sell limit."""
+        return await self.service.order(symbol, "sell", "limit", units, price, stop_loss, take_profit, connection_id=connection_id)
+
+    @_on_connection
+    async def buy_stop(self, symbol: str, units: Number, price: Number, stop_loss: Optional[Number] = None, take_profit: Optional[Number] = None, *,
+                       connection_id: str = "") -> pb.Command:
+        """Places a buy stop."""
+        return await self.service.order(symbol, "buy", "stop", units, price, stop_loss, take_profit, connection_id=connection_id)
+
+    @_on_connection
+    async def sell_stop(self, symbol: str, units: Number, price: Number, stop_loss: Optional[Number] = None, take_profit: Optional[Number] = None, *,
+                        connection_id: str = "") -> pb.Command:
+        """Places a sell stop."""
+        return await self.service.order(symbol, "sell", "stop", units, price, stop_loss, take_profit, connection_id=connection_id)
+
+    @_on_connection
+    async def protect(self, position_id: str, stop_loss: Optional[Number] = None, take_profit: Optional[Number] = None, *,
+                      connection_id: str = "") -> pb.Command:
+        """Sets the stop loss and/or take profit of a position. A value left out is not changed."""
+        request = pb.ModifyPositionRequest(
+            position_id=position_id,
+            stop_loss=None if stop_loss is None else pb.ProtectionChange(value=positive(stop_loss, "stop_loss")),
+            take_profit=None if take_profit is None else pb.ProtectionChange(value=positive(take_profit, "take_profit")))
+        return await self.service.account.position_modify(request, connection_id=connection_id)
+
+    @_on_connection
+    async def clear_protection(self, position_id: str, stop_loss: bool = True, take_profit: bool = True, *, connection_id: str = "") -> pb.Command:
+        """Removes the stop loss and/or take profit of a position."""
+        request = pb.ModifyPositionRequest(
+            position_id=position_id,
+            stop_loss=pb.ProtectionChange(clear=True) if stop_loss else None,
+            take_profit=pb.ProtectionChange(clear=True) if take_profit else None)
+        return await self.service.account.position_modify(request, connection_id=connection_id)
+
+    @_on_connection
+    async def close(self, position_id: str, units: Optional[Number] = None, *, connection_id: str = "") -> pb.Command:
+        """Closes a position, or part of it. Without ``units`` it first reads the size of the position and then closes all of it.
+
+        COMPLETED means "processing finished": read the positions to see whether the position is really gone.
+        """
+        need_id(position_id, "position_id")
+        if units is not None:
+            request = pb.ClosePositionRequest(position_id=position_id, quantity=positive(units, "units"))
+            return await self.service.account.position_close(request, connection_id=connection_id)
+        for position in await self.service.positions(connection_id=connection_id):
+            if position.id == position_id:
+                return await self._close_whole(position, "", connection_id)
+        raise ApiException("POSITION_NOT_FOUND", "POSITION_NOT_FOUND: " + position_id, grpc.StatusCode.NOT_FOUND)
+
+    @_on_connection
+    async def close_all(self, symbol: Optional[str] = None, *, connection_id: str = "") -> List[CloseResult]:
+        """Closes every open position (of one symbol when given), one after another, and returns one result per position.
+
+        A refused close does not stop the others. After an unknown outcome nothing more is sent: the remaining results have ``sent`` False.
+        Nothing raised by a close is lost: look at ``command`` and ``error`` of every result.
+        """
+        results: List[CloseResult] = []
+        stopped = False
+        for position in await self.service.positions(symbol, connection_id=connection_id):
+            request_id = _request_id("")
+            if stopped:
+                results.append(CloseResult(position.id, request_id, False, None, None))
+                continue
+            try:
+                command = await self._close_whole(position, request_id, connection_id)
+                results.append(CloseResult(position.id, request_id, True, command, None))
+                stopped = command.state == pb.EXECUTION_UNKNOWN
+            except ApiException as error:
+                results.append(CloseResult(position.id, request_id, error.code != "POSITION_QUANTITY_UNAVAILABLE", None, error))
+                stopped = isinstance(error, TradeOutcomeUnknown)
+        return results
+
+    async def _close_whole(self, position: pb.Position, request_id: str, connection_id: str) -> pb.Command:
+        size = to_decimal(position.quantity)
+        if size is None or size <= 0:
+            raise ApiException("POSITION_QUANTITY_UNAVAILABLE", "POSITION_QUANTITY_UNAVAILABLE: " + position.id, grpc.StatusCode.FAILED_PRECONDITION,
+                               client_request_id=request_id)
+        request = pb.ClosePositionRequest(client_request_id=request_id, position_id=position.id, quantity=position.quantity)
+        return await self.service.account.position_close(request, connection_id=connection_id)
