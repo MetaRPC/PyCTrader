@@ -2,8 +2,11 @@
 
 An open connection is billed until it is disconnected. Ending the program does not stop it.
 
-Ctrl+C (or SIGTERM, or closing the terminal) stops the example in order: no new order is sent, the trading example tries once to close what it opened, and the
-connection is closed. Pressing Ctrl+C again does not interrupt that. Only killing the process does.
+Ctrl+C stops the example in order: no new order is sent, the trading example tries once to close what it opened, and the connection is closed.
+Pressing Ctrl+C again does not interrupt that.
+SIGTERM, SIGHUP (Linux and macOS: the terminal was closed) and Ctrl+Break: the warnings are printed first, then everything is closed within about 4 seconds,
+because such a stop is often followed by a kill.
+Windows: closing the console window ends Python at once. Nothing is closed or printed then. Use Ctrl+C.
 
 Settings come from environment variables:
   MRPC_API_KEY              your key from https://mrpc.pro/my (without it the key TRIAL is used: about 15 minutes)
@@ -16,6 +19,10 @@ import os
 import signal
 import sys
 import threading
+
+HARD_LIMIT = 4.0   # seconds for everything after a hard stop
+hard_stop = []     # not empty after a hard stop
+at_risk = []       # functions that say what may be open, for the warnings of a hard stop
 
 from MetaRpcCTrader import ApiException, CTraderAccount
 
@@ -78,18 +85,37 @@ async def session(run, account):
         await run(account)
     finally:
         # Also after an error, after Ctrl+C, and when the answer of connect was lost.
-        failed = await account.disconnect_all()
+        failed = await close_connections(account)
         if failed:
             say(f"WARNING: {len(failed)} connection(s) may still be open and billed. Check https://mrpc.pro/my", sys.stderr)
+
+
+async def close_connections(account):
+    """disconnect_all, with a short limit after a hard stop. Returns the ids that may still be open."""
+    if not hard_stop:
+        return await account.disconnect_all()
+    if not account.connection_ids:
+        return []
+    closing = asyncio.ensure_future(account.disconnect_all())
+    await asyncio.wait((closing,), timeout=HARD_LIMIT / 2)
+    closing.add_done_callback(lambda j: j.cancelled() or j.exception())  # seen: no "never retrieved" message
+    return closing.result() if closing.done() else list(account.connection_ids)
 
 
 async def _main(run):
     task, loop = asyncio.current_task(), asyncio.get_running_loop()
     asked = []
+    hard_stop.clear()
+    at_risk.clear()
 
-    def stop():
+    def stop(number):
         if not asked:
             asked.append(True)
+            if number != signal.SIGINT:
+                hard_stop.append(True)
+                for text in [f() for f in reversed(at_risk)]:  # first of all: there may be no time for anything else
+                    if text:
+                        say("WARNING: " + text, sys.stderr)
             task.cancel()
             say("Stopping. Please wait.", sys.stderr)
         else:
@@ -99,9 +125,10 @@ async def _main(run):
     for name in ("SIGINT", "SIGTERM", "SIGHUP", "SIGBREAK"):
         if hasattr(signal, name):
             number = getattr(signal, name)
-            before[number] = signal.signal(number, lambda *_: loop.call_soon_threadsafe(stop))
+            before[number] = signal.signal(number, lambda n, _: loop.call_soon_threadsafe(stop, n))
     try:
         async with CTraderAccount() as account:
+            at_risk.append(lambda: "the connection may still be open and billed. Check https://mrpc.pro/my" if account.connection_ids else "")
             await session(run, account)
     finally:
         for number, handler in before.items():

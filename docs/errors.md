@@ -56,3 +56,16 @@ Browser sign-in:
 | `OAUTH_RESULT_INVALID` | the answer of the service was incomplete |
 
 Wrong arguments raise `ValueError` or `TypeError` before anything is sent.
+
+## What printing and logging show
+
+| | API key | password, tokens | grant | full connection id |
+| :-- | :-- | :-- | :-- | :-- |
+| `print`, `repr`, `str`, `%s`, f-strings, structlog, loguru, `rich.print` of an account, service, sugar, stream, sign-in, error, command or request | no | no | no | no |
+| `vars()` and JSON made from it; jsonpickle or pickle of an account, service, sugar or sign-in | no | no | no | no |
+| pickle or jsonpickle of an error or a `TradeCommand` | no | no | no | **yes**: it is needed to find the trade again |
+| `MessageToJson`, `MessageToDict` or pickle of a raw request or reply | no | **yes** | **yes** | **yes** |
+| tools that read every attribute (`rich.inspect`, a debugger) | **yes** | no | **yes** | **yes** |
+| tracebacks with local variables (loguru `diagnose=True`, Sentry) | **yes** | **yes** | **yes** | **yes** |
+
+Switch off local variables in tracebacks where your program handles passwords.

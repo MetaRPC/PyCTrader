@@ -1,5 +1,14 @@
 # Getting started
 
+The snippets on this page use:
+
+```python
+from MetaRpcCTrader import CTraderAccount, to_decimal
+
+access_token: str       # yours, from a safe place
+account: CTraderAccount
+```
+
 ## Install
 
 Python 3.11 or newer. Install from the repository:
@@ -51,6 +60,7 @@ await account.authenticate_with_tokens(access_token)
 `account.accounts` lists the accounts of this sign-in: number, name, currency, live or demo. Show them and let the user choose one. The list may be empty.
 
 ```python
+chosen = next(a for a in account.accounts if not a.live)  # the one your user chose
 try:
     await account.connect(chosen.account_id)
     summary = await account.account_summary()
@@ -62,10 +72,12 @@ finally:
 ```
 
 `disconnect_all` tries every connection, goes on after an error and returns the ids it could not close. A connection the service does not know counts as closed.
-It finishes within about 10 seconds, also when the task is cancelled meanwhile. `disconnect` does the same for one connection.
+It finishes within about 10 seconds, also when the task is cancelled meanwhile. It waits for a `connect` that is still on its way (a stopped `connect` goes on
+in the background, so that it can be closed), and after a `connect` without an answer it needs 5 seconds more before it believes "not found". `disconnect` does the same for one connection.
 
 !!! warning "Ctrl+C, SIGTERM and killing the process"
     `asyncio.run` turns Ctrl+C into a cancel, so `finally` blocks run. By default SIGTERM ends Python without them, and killing the process always does.
+    On Windows, closing the console window ends Python at once, and no program can clean up after that. Use Ctrl+C.
     `examples/sign_in.py` shows how to handle SIGTERM and SIGHUP (a closed terminal) too. A second Ctrl+C does not stop a disconnect that is running; more of them may.
     After a broken pipe (`| head`) `print` raises an error: print in a way that cannot stop your clean-up.
 
@@ -73,12 +85,12 @@ It finishes within about 10 seconds, also when the task is cancelled meanwhile. 
     A connection is billed from `connect` until `disconnect`. The first hour is the minimum.
     `close()`, leaving `async with` and ending the program do not stop it. A forgotten connection costs money until your balance is used up.
 
-`connect` fills `account.id`, the connection id. Keep it private.
+`connect` fills `account.id`, the connection id. Keep it private. Upper case, lower case and a form without dashes are the same id.
 
 * Every call uses the connection that was current when you made the call. A later `connect` never moves a running call, stream or helper to another account.
 * Connecting again does not close the earlier connection. `account.connection_ids` lists all that are open, or may be open.
 * When the answer of `connect` is lost, the id it tried stays in `connection_ids` (and in the exception). Call `connect` again with the same account: it sends the same id, so there is no second connection. (A trial ignores this.)
-* Pass your own GUID as `id` to the constructor to use the same connection id on every run. After a restart call `connect_by_token` to check it; `disconnect_all` closes it too. One id belongs to one account at a time. After `disconnect` it may be opened for another account; calls and streams that were started before then end with `CONNECTION_REPLACED`, and the symbol list is read again.
+* Pass your own GUID as `id` to the constructor to use the same connection id on every run. From the first call or stream that is sent with it, it is in `connection_ids`, and `disconnect_all` closes it, also after a restart. `connect_by_token` checks whether it is open. One id belongs to one account at a time. After `disconnect` it may be opened for another account; calls and streams that were started before then end with `CONNECTION_REPLACED`, and the symbol list is read again.
 * Use one account object in one event loop. In a second `asyncio.run` it opens a new channel by itself; in a loop of another thread that runs at the same time you get `WRONG_EVENT_LOOP` and nothing is sent.
 
 `disconnect` closes the connection. Open positions and orders stay at the broker.

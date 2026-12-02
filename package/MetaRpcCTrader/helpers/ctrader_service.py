@@ -36,12 +36,17 @@ class TradeResult(NamedTuple):
     ``position``: the position the order opened or changed, or None when none was found.
     ``filled``: how many units the order really added to that position, or None when nobody can tell.
     ``is_new``: True when the order opened the position, False when the position existed before (an account that nets positions).
+    ``candidates``: when the broker named no position, the positions of the symbol that are new or different now. One of them may be this order's, or none:
+    another program can trade at the same time.
+    ``older_changed``: a position that was there before is gone or smaller. Nobody can tell whether this order did it.
     """
 
     command: TradeCommand
     position: Optional[pb.Position]
     filled: Optional[Decimal]
     is_new: Optional[bool]
+    candidates: List[pb.Position] = []
+    older_changed: bool = False
 
 
 class _Symbols:
@@ -81,6 +86,12 @@ class CTraderService:
 
     def __repr__(self) -> str:
         return f"<{type(self).__name__} of {self.account!r}>"
+
+    def __getstate__(self) -> Dict[str, str]:
+        return {"account": repr(self.account)}  # for tools that dump objects
+
+    def __setstate__(self, state: Any) -> None:
+        raise TypeError("this object cannot be restored; make a new one")
 
     def _pin(self, connection_id: Optional[str]) -> str:
         return self.account._pin(connection_id)
@@ -284,7 +295,8 @@ class CTraderService:
                                     connection_id: str = "") -> TradeResult:
         """Sends a market order once, waits for its result and finds the position with its real size.
 
-        ``position`` is None when no position was found. If the state is not REJECTED or EXPIRED_BEFORE_DISPATCH, one may still be open: check.
+        ``position`` is the one the broker named for this order, never a guess. It is None when the broker named none or it is not in the list: then look
+        at ``candidates`` and ``older_changed``. If the state is not REJECTED or EXPIRED_BEFORE_DISPATCH, a position may be open: check.
         On an account that nets positions the order can change an older position: then ``is_new`` is False. Do not close or protect it as if it were yours.
         When the answer is lost it asks what happened. If that stays unknown, or the wait is cancelled or fails after the order was sent,
         :class:`TradeOutcomeUnknown` is raised, so the request id is never lost.
@@ -327,32 +339,32 @@ class CTraderService:
                              until: float, poll_interval: float, connection: str) -> TradeResult:
         if command.state in (pb.REJECTED, pb.EXPIRED_BEFORE_DISPATCH):
             return TradeResult(command, None, None, None)
+        result = TradeResult(command, None, None, None)
         # The broker may show the position a moment later than the command.
         show_until = time.monotonic() + min(_left(until), 5.0)
         while True:
             try:
                 snapshot = await self.account.opened_orders(connection_id=connection, timeout=_left(show_until))
                 result = self._match(command, side, wanted, before, list(snapshot.positions), symbol_id)
-                if result.position is not None:
+                if result.position is not None or result.candidates or result.older_changed:
                     return result
             except ApiException as error:
                 if not _keep_asking(error):
                     raise
             if time.monotonic() + poll_interval >= show_until:
-                return TradeResult(command, None, None, None)
+                return result
             await asyncio.sleep(poll_interval)
 
     @staticmethod
-    def _match(command: TradeCommand, side: str, wanted: Decimal, before: Dict[str, _Before],
-               positions: List[pb.Position], symbol_id: str) -> TradeResult:
-        if command.position_id:
-            candidates = [p for p in positions if p.id == command.position_id]
-        else:
-            same = [p for p in positions if p.symbol_id == symbol_id and p.side == side]
-            candidates = [p for p in same if p.id not in before] or [p for p in same if _more(p, before[p.id])]
-        if len(candidates) != 1:  # none, or other orders opened positions at the same time: do not guess
-            return TradeResult(command, None, None, None)
-        [position] = candidates
+    def _match(command: TradeCommand, side: str, wanted: Decimal, before: Dict[str, _Before], positions: List[pb.Position], symbol_id: str) -> TradeResult:
+        now = {p.id: p for p in positions if p.symbol_id == symbol_id}
+        position_id = command.position_id or command.confirmed_position.id
+        older_changed = any(_shrank(old, now.get(id)) for id, old in before.items())
+        position = next((p for p in positions if position_id and p.id == position_id), None)
+        if position is None:
+            # Only an id the broker gave makes a position this order's. Another trade can open one of the same size at the same time.
+            candidates = [p for p in now.values() if p.id not in before or _changed(before[p.id], p)]
+            return TradeResult(command, None, None, None, candidates, older_changed)
         size, is_new = to_decimal(position.quantity), position.id not in before
         old_side, old_size = before.get(position.id, (side, Decimal(0)))
         filled: Optional[Decimal] = None
@@ -361,16 +373,22 @@ class CTraderService:
         # Otherwise the order reduced or turned an older position. And more than was wanted means that somebody else traded too: nobody can tell.
         if filled is not None and filled > wanted:
             filled = None
-        return TradeResult(command, position, filled, is_new)
+        return TradeResult(command, position, filled, is_new, [], older_changed)
 
 
 def _left(until: float) -> float:
     return max(until - time.monotonic(), 0.5)
 
 
-def _more(position: pb.Position, earlier: _Before) -> bool:
+def _changed(old: _Before, position: pb.Position) -> bool:
+    return old != (position.side, to_decimal(position.quantity))
+
+
+def _shrank(old: _Before, position: Optional[pb.Position]) -> bool:
+    if position is None or position.side != old[0]:
+        return True
     size = to_decimal(position.quantity)
-    return earlier[0] != position.side or (size is not None and earlier[1] is not None and size > earlier[1])
+    return size is not None and old[1] is not None and size < old[1]
 
 
 def _keep_asking(error: ApiException) -> bool:

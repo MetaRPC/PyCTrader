@@ -1,5 +1,15 @@
 # Trading safely
 
+The snippets on this page use:
+
+```python
+from decimal import Decimal
+from MetaRpcCTrader import TradeOutcomeUnknown, CTraderService, CTraderSugar, ctrader_pb2 as pb
+
+service: CTraderService      # CTraderService(account)
+sugar: CTraderSugar          # CTraderSugar(service)
+```
+
 The five trading calls are `order_send`, `order_cancel`, `order_modify`, `position_close` and `position_modify`.
 **The SDK sends each of them exactly once.** Sending an order twice could open two positions.
 
@@ -12,7 +22,8 @@ result = await sugar.buy_market_and_wait("EURUSD", 1000)      # sends once, then
 if result.command.state in (pb.REJECTED, pb.EXPIRED_BEFORE_DISPATCH):
     print("refused:", result.command.error_code)
 elif result.position is None:
-    print("WARNING: no position was found, but one may be open. Check your account.")
+    print("WARNING: the broker named no position, but one may be open. Check your account.")
+    print("new or different now:", [p.id for p in result.candidates])   # may belong to another trade
 elif not result.is_new or result.filled is None:
     print("WARNING: the order changed an older position. Do not close or protect all of it.")
 else:
@@ -31,7 +42,10 @@ Some accounts have one position per symbol. An order then adds to it, reduces it
 
 | Field | Meaning |
 | :-- | :-- |
+| `position` | the position the broker named for this order, never a guess. None when it named none |
+| `candidates` | without a name: positions that are new or different now. They may belong to another trade, so do not close them |
 | `is_new` | True: the order opened the position. False: it existed before |
+| `older_changed` | an older position of the symbol is gone or smaller. Nobody can tell what this order did |
 | `filled` | units this order added. None when nobody can tell: the order went against an older position, or somebody else traded at the same time |
 
 `close(position_id)` closes all of a position, also the units that were there before. `close(position_id, None)` is refused, so an unknown `filled` never closes everything. Close `result.filled` units instead, and do not change the stop of an older position.

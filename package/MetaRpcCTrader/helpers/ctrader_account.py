@@ -21,7 +21,7 @@ import grpc
 
 from .. import ctrader_pb2 as pb
 from .. import ctrader_pb2_grpc as rpc
-from .errors import ApiException, TradeOutcomeUnknown, account_closed, is_refusal
+from .errors import ApiException, TradeOutcomeUnknown, account_closed, is_refusal, reason_of
 from .stream import EventStream, ReconnectCallback, _Feed
 from .values import TradeCommand, need_id, need_positive, seconds
 
@@ -31,6 +31,7 @@ _REQUEST_ID = re.compile(r"[A-Za-z0-9_-]{8,100}")
 _READ_TRIES = 3
 _REMEMBERED_TRADES = 10_000
 _DISCONNECT_LIMIT = 10.0
+_SETTLE = 5.0  # after a connect without an answer, "not found" is believed only when it stays like that for so long
 _GRACE = 5.0  # gRPC keeps the time limits itself; this is the extra time before the SDK stops waiting for gRPC
 _CHANNEL_OPTIONS = (
     # gRPC must not send anything a second time on its own. Only _read below repeats a call, and it only handles reads.
@@ -64,6 +65,12 @@ class CTraderSignIn:
     def __repr__(self) -> str:
         return "<CTraderSignIn>"
 
+    def __getstate__(self) -> Dict[str, str]:
+        return {"hidden": "yes"}  # for tools that dump objects (not empty: jsonpickle would then read the fields itself). To keep a sign-in, save authorize_url and state yourself, as secrets
+
+    def __setstate__(self, state: Any) -> None:
+        raise TypeError("a sign-in cannot be restored this way; make a new one from authorize_url and state")
+
 
 class _Connection(str):
     """A connection id, and which of its lives is meant: the same id can be disconnected and opened again for another account."""
@@ -93,7 +100,7 @@ class CTraderAccount:
     """
 
     # Not in vars(): loggers that write all fields must not show the key, the grant or a connection id.
-    __slots__ = ("api_key", "id", "grant_id", "_chosen_id", "_lives", "_lists", "_account_of", "_switching", "_connection_ids", "_lost_connects", "_trades",
+    __slots__ = ("api_key", "id", "grant_id", "_chosen_id", "_lives", "_lists", "_account_of", "_switching", "_connection_ids", "_lost_connects", "_unclear", "_connecting", "_trades",
                  "__dict__", "__weakref__")
 
     #: Production gRPC endpoint.
@@ -116,8 +123,8 @@ class CTraderAccount:
         if id and not _GUID.fullmatch(id):
             raise ValueError("The connection id must be a GUID.")
         #: The current connection id. Set by :meth:`connect`.
-        self.id: str = id or ""
-        self._chosen_id: str = id or ""
+        self.id: str = _canonical(id or "")
+        self._chosen_id: str = self.id
         #: The grant from the last sign-in. Keep it private. With it you can connect again without a new sign-in.
         self.grant_id: str = ""
         #: The broker accounts the last sign-in returned.
@@ -135,11 +142,19 @@ class CTraderAccount:
         self._account_of: Dict[str, str] = {}
         self._switching: Dict[str, asyncio.Future] = {}
         self._connection_ids: List[str] = []
+        self._unclear: Set[str] = set()  # a connect with this id had no clear answer
+        self._connecting: Dict[str, asyncio.Task] = {}
         self._lost_connects: "OrderedDict[Tuple[str, str], str]" = OrderedDict()
         self._trades: "OrderedDict[Tuple[str, str], Dict[str, str]]" = OrderedDict()
 
     def __repr__(self) -> str:
         return f"<{type(self).__name__} {self.grpc_server}>"
+
+    def __getstate__(self) -> Dict[str, str]:
+        return {"grpc_server": self.grpc_server}  # for tools that dump objects: no key, no grant, no connection id
+
+    def __setstate__(self, state: Any) -> None:
+        raise TypeError("an account object cannot be restored; make a new one")
 
     @property
     def call_timeout(self) -> float:
@@ -186,7 +201,10 @@ class CTraderAccount:
 
     @property
     def connection_ids(self) -> Tuple[str, ...]:
-        """The connections this object opened (or may have opened, when an answer was lost) and did not disconnect. Keep them private."""
+        """The connections this object opened (or may have opened, when an answer was lost) or used, and did not disconnect. Keep them private.
+
+        An id of your own counts from the first call or stream that is sent with it: after a restart it may still be open.
+        """
         return tuple(self._connection_ids)
 
     # ---------------------------------------------------------------- sign-in
@@ -276,6 +294,9 @@ class CTraderAccount:
 
         The SDK chooses a new connection id for every call (a trial ignores it; ``id`` is always what the service answered). When the answer is lost,
         call ``connect`` again with the same account: it sends the same id, so there will not be a second connection.
+
+        When you stop the task meanwhile (Ctrl+C, a time limit), the call that was sent goes on in the background, at most ``call_timeout``, so that
+        :meth:`disconnect_all` can close what it opened. The connection does not become the current one then.
         """
         return self._connect(account_id, self.grant_id if grant_id is None else grant_id)
 
@@ -284,8 +305,28 @@ class CTraderAccount:
         stubs = self._open()
         lost = self._lost_connects.pop((grant, account_id), "")
         wanted = self._chosen_id or lost or str(uuid.uuid4())
-        while (other := self._switching.get(wanted)) is not None:  # two connects with the same id: one after the other
-            await asyncio.wait((other,))
+        try:
+            while (other := self._connecting.get(wanted)) is not None:  # two connects with the same id: one after the other
+                await asyncio.wait((other,))
+            self._open()
+        except BaseException:  # nothing was sent
+            if lost:
+                self._lost_connects[(grant, account_id)] = lost
+            raise
+        # A task of its own: a stop of the caller must not cancel a Connect that was sent. A Disconnect could then overtake it.
+        task = self._connecting[wanted] = asyncio.ensure_future(self._send_connect(stubs, account_id, grant, wanted, bool(lost)))
+        try:
+            data = await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if not task.done() or task.cancelled():
+                self._lost_connects[(grant, account_id)] = wanted
+            task.add_done_callback(lambda t: t.cancelled() or t.exception())  # seen: no "never retrieved" warning
+            raise
+        self.grant_id = grant
+        self.id = data.id
+        return data
+
+    async def _send_connect(self, stubs: "_Stubs", account_id: str, grant: str, wanted: str, lost: bool) -> pb.ConnectionData:
         created = wanted not in self._connection_ids
         self._remember(wanted)
         switching: Optional[asyncio.Future] = None
@@ -297,6 +338,7 @@ class CTraderAccount:
         except grpc.aio.AioRpcError as error:
             if not is_refusal(error):
                 self._lost_connects[(grant, account_id)] = wanted
+                self._unclear.add(wanted)
                 self._new_life(wanted, account_id)
             elif created:
                 self._forget(wanted)  # a refusal says nothing about an id that was there before
@@ -305,6 +347,7 @@ class CTraderAccount:
             raise ApiException.from_rpc(error, connection_id=wanted) from error
         except BaseException as error:
             self._lost_connects[(grant, account_id)] = wanted
+            self._unclear.add(wanted)
             self._new_life(wanted, account_id)
             if isinstance(error, ApiException):
                 error.connection_id = wanted
@@ -313,11 +356,12 @@ class CTraderAccount:
             if reply.data.id != wanted:
                 self._forget(wanted)
             self._remember(reply.data.id)
+            self._unclear.discard(wanted)
+            self._unclear.discard(reply.data.id)
             self._new_life(reply.data.id, account_id)
-            self.grant_id = grant
-            self.id = reply.data.id
             return reply.data
         finally:
+            self._connecting.pop(wanted, None)
             if switching is not None:
                 del self._switching[wanted]
                 switching.set_result(None)
@@ -338,6 +382,7 @@ class CTraderAccount:
             return chosen
         if not isinstance(chosen, str) or not _PRINTABLE.fullmatch(chosen):
             raise ValueError("a connection id has no spaces, line breaks or other special characters")
+        chosen = _canonical(chosen)
         pinned = _Connection(chosen)
         pinned.life, pinned.lists = self._lives.get(chosen, 0), self._lists.get(chosen, 0)
         return pinned
@@ -351,6 +396,8 @@ class CTraderAccount:
         if self._lives.get(connection, 0) != connection.life:
             raise ApiException("CONNECTION_REPLACED", "CONNECTION_REPLACED: this connection was disconnected or opened for another account; nothing was sent.",
                                grpc.StatusCode.FAILED_PRECONDITION, connection_id=str(connection))
+        if connection == self._chosen_id or connection == self.id:
+            self._remember(str(connection))  # something is sent with it: after a restart it may be open and billed
 
     def _remember(self, connection_id: str) -> None:
         if connection_id and connection_id not in self._connection_ids:
@@ -359,6 +406,7 @@ class CTraderAccount:
     def _forget(self, connection_id: str) -> None:
         if connection_id in self._connection_ids:
             self._connection_ids.remove(connection_id)
+        self._unclear.discard(connection_id)
 
     @_on_connection
     async def connect_by_token(self, *, connection_id: str = "") -> pb.ConnectionReply:
@@ -385,13 +433,28 @@ class CTraderAccount:
     async def disconnect(self, *, connection_id: str = "") -> None:
         """Closes a connection (the current one by default) and ends its billing. Open positions and orders stay at the broker. Not retried.
 
-        It is finished, within 10 seconds, also when the task is cancelled meanwhile; the cancel goes on afterwards.
+        It is finished, within 10 seconds, also when the task is cancelled meanwhile; the cancel goes on afterwards. It waits for a connect with this id
+        that is still on its way, and after a connect without an answer it needs 5 seconds more before it believes "not found".
         """
         await _finish(lambda: self._disconnect(connection_id))
 
     async def _disconnect(self, connection: str) -> None:
+        if (connecting := self._connecting.get(connection)) is not None:
+            await asyncio.wait((connecting,))
+            connection = self._pin(str(connection))
+        settled: Optional[float] = None
         try:
-            await self._once(self._open().connection.Disconnect, pb.Empty(), connection, _DISCONNECT_LIMIT)
+            while True:
+                try:
+                    await self._once(self._open().connection.Disconnect, pb.Empty(), connection, _DISCONNECT_LIMIT)
+                    break
+                except ApiException as error:
+                    now = time.monotonic()
+                    settled = now if settled is None else settled
+                    # The Connect that had no answer may still arrive at the service after this Disconnect.
+                    if error.code != "TERMINAL_INSTANCE_NOT_FOUND" or connection not in self._unclear or now - settled >= _SETTLE:
+                        raise
+                await asyncio.sleep(0.5)
         except ApiException as error:
             if error.code == "TERMINAL_INSTANCE_NOT_FOUND":
                 self._forget(connection)
@@ -404,24 +467,31 @@ class CTraderAccount:
         self._new_life(connection, None)
 
     async def disconnect_all(self) -> List[str]:
-        """Closes every connection of ``connection_ids`` and the current one, also after an error, and returns the ids that could not be closed.
+        """Closes every connection of ``connection_ids``, also after an error, and returns the ids that could not be closed.
 
         Those may still be open and billed: try again, or check https://mrpc.pro/my. A connection the service does not know counts as closed.
-        It is finished, within about 10 seconds, also when the task is cancelled meanwhile; the cancel goes on afterwards.
+        It is finished, within about 10 seconds, also when the task is cancelled meanwhile; the cancel goes on afterwards. It first waits for a connect that
+        is still on its way, and after a connect without an answer it needs 5 seconds more before it believes "not found".
         """
         return await _finish(self._disconnect_all)
 
     async def _disconnect_all(self) -> List[str]:
+        if self._connecting:
+            await asyncio.wait(list(self._connecting.values()))
         ids = list(self._connection_ids)
-        if self.id and self.id not in ids and self._account_of.get(self.id) != "":
-            ids.append(self.id)  # an id of your own that was used without connect
-
         async def one(connection_id: str) -> bool:
-            try:
-                await self._disconnect(self._pin(connection_id))
-            except ApiException as error:
-                return error.code == "TERMINAL_INSTANCE_NOT_FOUND"
-            return True
+            until = time.monotonic() + _DISCONNECT_LIMIT
+            while True:
+                try:
+                    await self._disconnect(self._pin(connection_id))
+                    return True
+                except ApiException as error:
+                    if error.code == "TERMINAL_INSTANCE_NOT_FOUND":
+                        return True
+                    # A short outage: closing a connection twice does no harm.
+                    if error.status_code is not grpc.StatusCode.UNAVAILABLE or time.monotonic() + 0.5 >= until:
+                        return False
+                await asyncio.sleep(0.5)
 
         closed = await asyncio.gather(*(one(i) for i in ids))
         return [i for i, ok in zip(ids, closed) if not ok]
@@ -592,6 +662,8 @@ class CTraderAccount:
             if not self._loop.is_closed():
                 raise ApiException("WRONG_EVENT_LOOP", "WRONG_EVENT_LOOP: this account object is used in another event loop that is still running. "
                                    "Make one account object per event loop. Nothing was sent.", grpc.StatusCode.FAILED_PRECONDITION)
+            self._unclear.update(self._connecting)  # a connect that was cut off by the end of that loop
+            self._connecting.clear()
             self._channel = self._stubs = None  # the earlier loop is gone (a second asyncio.run): a new channel in this one
             self._open_streams.clear()
             self._switching.clear()
@@ -622,6 +694,10 @@ class CTraderAccount:
                 return _answered(await method(request, metadata=self._metadata(connection_id), timeout=limit))
         except TimeoutError as error:
             raise ApiException("DEADLINE_EXCEEDED", "gRPC did not end the call in time", grpc.StatusCode.DEADLINE_EXCEEDED, connection_id=str(connection_id)) from error
+        except grpc.aio.AioRpcError as error:
+            if reason_of(error.details() or "") == "TERMINAL_INSTANCE_NOT_FOUND" and connection_id not in self._unclear:
+                self._forget(connection_id)
+            raise
         except asyncio.CancelledError as error:
             # close() cancels open calls. That must not look as if the caller's own task had been cancelled.
             cancelling = getattr(asyncio.current_task(), "cancelling", None)  # Python 3.11 and newer
@@ -673,6 +749,8 @@ class CTraderAccount:
                 command = _answered(await call)
         except grpc.aio.AioRpcError as error:
             if is_refusal(error):
+                if reason_of(error.details() or "") == "TERMINAL_INSTANCE_NOT_FOUND" and connection_id not in self._unclear:
+                    self._forget(connection_id)
                 raise ApiException.from_rpc(error, request_id, connection_id) from error
             raise TradeOutcomeUnknown(operation, request_id, connection_id, error.code(), error) from error
         except asyncio.CancelledError as error:
@@ -822,6 +900,11 @@ def _request_id(given: str) -> str:
     if not _REQUEST_ID.fullmatch(given):
         raise ValueError("client_request_id must be 8 to 100 characters of A-Z a-z 0-9 _ -")
     return given
+
+
+def _canonical(connection_id: str) -> str:
+    """The spelling the service uses: lower case, with dashes. Two spellings of one id must not look like two connections."""
+    return str(uuid.UUID(connection_id)) if _GUID.fullmatch(connection_id) else connection_id
 
 
 def _parse_server(server: str) -> Tuple[bool, str]:

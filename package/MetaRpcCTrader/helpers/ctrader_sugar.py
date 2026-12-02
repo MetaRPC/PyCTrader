@@ -1,7 +1,7 @@
 """Top layer: one-line trading helpers. Quantities are UNITS, not lots."""
 from __future__ import annotations
 
-from typing import List, NamedTuple, Optional, Union
+from typing import Any, Dict, List, NamedTuple, Optional, Union
 
 import grpc
 
@@ -46,6 +46,12 @@ class CTraderSugar:
 
     def __repr__(self) -> str:
         return f"<{type(self).__name__} of {self.service.account!r}>"
+
+    def __getstate__(self) -> Dict[str, str]:
+        return {"account": repr(self.service.account)}  # for tools that dump objects
+
+    def __setstate__(self, state: Any) -> None:
+        raise TypeError("this object cannot be restored; make a new one")
 
     def _pin(self, connection_id: Optional[str]) -> str:
         return self.service._pin(connection_id)

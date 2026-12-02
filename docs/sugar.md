@@ -1,5 +1,14 @@
 # CTraderSugar
 
+The snippets on this page use:
+
+```python
+from decimal import Decimal
+from MetaRpcCTrader import CTraderAccount, CTraderSugar
+
+account: CTraderAccount      # connected, see "Getting started"
+```
+
 The top layer: one line per trade. Quantities are units, not lots.
 
 ```python

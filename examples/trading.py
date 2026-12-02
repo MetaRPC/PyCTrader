@@ -5,6 +5,7 @@ It needs an account without an open EURUSD position: on an account that nets pos
 import asyncio
 from decimal import Decimal
 
+import sign_in
 from sign_in import main, say
 from MetaRpcCTrader import ApiException, TradeOutcomeUnknown, CTraderService, CTraderSugar, to_decimal, ctrader_pb2 as pb
 
@@ -20,9 +21,16 @@ class Opened:
 
     maybe = False          # an order was sent, and no one knows yet that nothing is open
     position_id = ""
+    wanted = None          # what this run ordered
     units = None           # what this run bought
     lost = None            # a buy whose answer was lost
     close_sent = False     # a close is sent once, also when its outcome is unknown
+    sending = False        # the buy is on its way
+
+    def risk(self):
+        if not (self.maybe or self.sending):
+            return ""
+        return (f"position {self.position_id}" if self.position_id else "a position") + " may still be open. Check your account."
 
 
 async def run(account):
@@ -33,6 +41,7 @@ async def run(account):
         say(f"There is an open {SYMBOL} position already. Close it first, or use another demo account. Nothing was sent.")
         return
     opened = Opened()
+    sign_in.at_risk.append(opened.risk)
     try:
         await trade(service, sugar, symbol, opened)
     finally:
@@ -41,18 +50,25 @@ async def run(account):
 
 
 async def trade(service, sugar, symbol, opened):
-    units = to_decimal(symbol.min_quantity) or 1000
+    units = opened.wanted = to_decimal(symbol.min_quantity) or 1000
+    opened.sending = True
     try:
         # Sends the order once, waits for its result and finds the position.
         result = await sugar.buy_market_and_wait(SYMBOL, units)
     except TradeOutcomeUnknown as lost:
         opened.maybe, opened.lost = True, lost
         raise
+    finally:
+        opened.sending = False
     opened.maybe = result.command.state not in (pb.REJECTED, pb.EXPIRED_BEFORE_DISPATCH)  # before anything else can fail
     say(f"buy: {name(result.command)} {result.command.error_code}")
     if not opened.maybe:
         return  # refused, nothing was opened
+    if result.older_changed:
+        say("An older position changed. Nobody can tell what this order did.")
     if result.position is None:
+        for p in result.candidates:
+            say(f"The broker named no position. This one is new or different: {p.id}, {p.side} {to_decimal(p.quantity)}. It may belong to another trade.")
         return
     position = result.position
     opened.position_id, opened.units = position.id, result.filled
@@ -101,13 +117,23 @@ async def look(service, opened):
 
 async def clean_up(service, sugar, opened):
     try:
-        await asyncio.wait_for(try_to_close(service, sugar, opened), 30)
+        if sign_in.hard_stop:
+            # Little time, and the warning was printed already. The close goes first; the connection is not kept waiting for its result for long:
+            # a Disconnect that overtakes the close would make the service refuse it.
+            closing = asyncio.ensure_future(try_to_close(service, sugar, opened))
+            await asyncio.wait((closing,), timeout=sign_in.HARD_LIMIT / 2)
+            disconnecting = asyncio.ensure_future(service.account.disconnect_all())
+            await asyncio.wait((closing, disconnecting), timeout=sign_in.HARD_LIMIT / 2)
+            for job in (closing, disconnecting):
+                job.cancel()
+                job.add_done_callback(lambda j: j.cancelled() or j.exception())  # seen: no "never retrieved" message
+        else:
+            await asyncio.wait_for(try_to_close(service, sugar, opened), 30)
     except (ApiException, ValueError, asyncio.TimeoutError) as error:
         say(f"clean-up: {getattr(error, 'code', type(error).__name__)}")
     finally:
         if opened.maybe:
-            which = f"position {opened.position_id}" if opened.position_id else "a position"
-            say(f"WARNING: {which} may still be open. Check your account.")
+            say("WARNING: " + opened.risk())
 
 
 async def try_to_close(service, sugar, opened):
@@ -119,9 +145,12 @@ async def try_to_close(service, sugar, opened):
         if found is not None and found.state in (pb.REJECTED, pb.EXPIRED_BEFORE_DISPATCH):
             opened.maybe = False
             return
-        positions = await service.positions(SYMBOL)  # there was none before this run
-        if len(positions) == 1 and positions[0].side == "buy":
-            opened.position_id, opened.units = positions[0].id, to_decimal(positions[0].quantity)
+        # Only the id the broker gave for this order counts. Any other position may belong to another trade.
+        own = (found.position_id or found.confirmed_position.id) if found is not None else ""
+        for p in await service.positions(SYMBOL):
+            size = to_decimal(p.quantity)
+            if own and p.id == own and p.side == "buy" and size is not None and size <= opened.wanted:
+                opened.position_id, opened.units = p.id, size
     if opened.position_id and opened.units and not opened.close_sent:
         await close(service, sugar, opened)
     elif opened.position_id and opened.close_sent:

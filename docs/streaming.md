@@ -1,5 +1,14 @@
 # Streaming
 
+The snippets on this page use:
+
+```python
+from MetaRpcCTrader import CTraderAccount, to_decimal, ctrader_pb2 as pb
+
+account: CTraderAccount      # connected, see "Getting started"
+symbol: pb.Instrument          # await service.symbol("EURUSD")
+```
+
 ```python
 def told(stream, reason):
     print(stream, "subscribes again:", reason.code)

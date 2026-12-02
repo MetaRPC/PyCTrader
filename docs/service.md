@@ -1,5 +1,13 @@
 # CTraderService
 
+The snippets on this page use:
+
+```python
+from MetaRpcCTrader import CTraderAccount, CTraderService
+
+account: CTraderAccount      # connected, see "Getting started"
+```
+
 The middle layer: `Decimal` values and symbol names.
 
 ```python

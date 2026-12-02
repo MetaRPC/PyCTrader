@@ -55,6 +55,11 @@ class State:
         self.read_delay = 0.0
         self.disconnect_failures = {} # connection id -> (status, detail)
         self.disconnect_delay = 0.0
+        self.strict = False           # Disconnect knows which connections are open
+        self.open = set()
+        self.connect_delay = 0.0
+        self.connect_cancelled = 0
+        self.late_open = None         # seconds after a lost Connect until the connection is there (None: never)
         self.burst = 0
         self.ticking = False          # endless prices with the time they were made
 
@@ -94,7 +99,16 @@ class Connection(rpc.ConnectionServicer):
             await context.abort(grpc.StatusCode.NOT_FOUND, "GRANT_NOT_FOUND: sign in again")
         sent = self.state.metadata["Connect"].get("id", "")
         id = "trial-%d" % self.state.count("Connect") if self.state.trial_ids else sent or CONNECTION_ID
+        try:
+            await asyncio.sleep(self.state.connect_delay)
+        except asyncio.CancelledError:
+            self.state.connect_cancelled += 1
+            raise
         self.state.accounts[id] = request.account_id
+        if self.state.connect_failure is None:
+            self.state.open.add(id)
+        elif self.state.late_open is not None:
+            asyncio.get_running_loop().call_later(self.state.late_open, self.state.open.add, id)
         if self.state.connect_failure is not None:
             (status, detail), self.state.connect_failure = self.state.connect_failure, None
             await context.abort(status, detail)
@@ -116,6 +130,9 @@ class Connection(rpc.ConnectionServicer):
         failure = self.state.disconnect_failures.get(asked)
         if failure:
             await context.abort(*failure)
+        if self.state.strict and asked not in self.state.open:
+            await context.abort(grpc.StatusCode.NOT_FOUND, "TERMINAL_INSTANCE_NOT_FOUND: not found")
+        self.state.open.discard(asked)
         return pb.Empty()
 
 
