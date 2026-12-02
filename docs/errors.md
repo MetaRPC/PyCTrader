@@ -33,6 +33,7 @@
 | `AMBIGUOUS_REQUEST_ID` | the request id was used on several connections: give `connection_id` |
 | `CONNECTION_REPLACED` | the connection was disconnected or opened for another account after you started this; nothing was sent |
 | `ACCOUNT_CLOSED` | `close()` was called on this account object |
+| `GRPC_STOPPED` | the gRPC library stopped working in this process, because an event loop was closed while calls were open: restart the program |
 | `WRONG_EVENT_LOOP` | use one account object per event loop; nothing was sent |
 | `POSITION_NOT_FOUND` | no open position has this id; nothing was sent |
 | `POSITION_QUANTITY_UNAVAILABLE` | the size of the position is not known; nothing was sent |

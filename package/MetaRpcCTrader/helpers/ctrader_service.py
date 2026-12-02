@@ -70,6 +70,8 @@ class CTraderService:
     Every method belongs to the connection that was current when it was called, for all its steps. Give ``connection_id`` to use another one.
     """
 
+    __slots__ = ("account", "_symbols", "__dict__", "__weakref__")  # not in vars(): the lists are kept under connection ids
+
     def __init__(self, account: CTraderAccount):
         if account is None:
             raise ValueError("account is required")
@@ -374,4 +376,6 @@ def _more(position: pb.Position, earlier: _Before) -> bool:
 def _keep_asking(error: ApiException) -> bool:
     if error.code == "ACCOUNT_CLOSED":
         return False
+    if not error.from_server:
+        return True  # a reset or a proxy page: the service has not answered yet
     return error.status_code in _KEEP_ASKING or error.code in ("RATE_LIMITED", "AUTHORITY_BUSY")

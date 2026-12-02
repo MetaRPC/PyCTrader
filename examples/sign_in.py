@@ -2,7 +2,7 @@
 
 An open connection is billed until it is disconnected. Ending the program does not stop it.
 
-Ctrl+C (or SIGTERM) stops the example in order: no new order is sent, the trading example tries once to close what it opened, and the
+Ctrl+C (or SIGTERM, or closing the terminal) stops the example in order: no new order is sent, the trading example tries once to close what it opened, and the
 connection is closed. Pressing Ctrl+C again does not interrupt that. Only killing the process does.
 
 Settings come from environment variables:
@@ -18,6 +18,16 @@ import sys
 import threading
 
 from MetaRpcCTrader import ApiException, CTraderAccount
+
+
+def say(text, file=None):
+    """print() that never fails: the output may be a pipe or a terminal that is gone, and the clean-up must go on."""
+    for out in (file or sys.stdout, sys.stderr):
+        try:
+            print(text, file=out, flush=True)
+            return
+        except (OSError, ValueError):
+            pass
 
 
 async def sign_in(account):
@@ -70,7 +80,7 @@ async def session(run, account):
         # Also after an error, after Ctrl+C, and when the answer of connect was lost.
         failed = await account.disconnect_all()
         if failed:
-            print(f"WARNING: {len(failed)} connection(s) may still be open and billed. Check https://mrpc.pro/my", file=sys.stderr)
+            say(f"WARNING: {len(failed)} connection(s) may still be open and billed. Check https://mrpc.pro/my", sys.stderr)
 
 
 async def _main(run):
@@ -80,13 +90,13 @@ async def _main(run):
     def stop():
         if not asked:
             asked.append(True)
-            print("Stopping. Please wait.", file=sys.stderr)
             task.cancel()
+            say("Stopping. Please wait.", sys.stderr)
         else:
-            print("Already stopping. Please wait.", file=sys.stderr)
+            say("Already stopping. Please wait.", sys.stderr)
 
     before = {}
-    for name in ("SIGINT", "SIGTERM", "SIGBREAK"):
+    for name in ("SIGINT", "SIGTERM", "SIGHUP", "SIGBREAK"):
         if hasattr(signal, name):
             number = getattr(signal, name)
             before[number] = signal.signal(number, lambda *_: loop.call_soon_threadsafe(stop))
@@ -102,7 +112,7 @@ def main(run):
     try:
         asyncio.run(_main(run))
     except ApiException as error:
-        print(f"{error.code}: {error.message}", file=sys.stderr)
+        say(f"{error.code}: {error.message}", sys.stderr)
         raise SystemExit(1) from None
     except asyncio.CancelledError:
         raise SystemExit("Stopped.") from None

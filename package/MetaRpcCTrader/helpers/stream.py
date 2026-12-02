@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections import OrderedDict
 from typing import Any, Awaitable, Callable, Optional
 
@@ -26,6 +27,9 @@ class _Feed:
         self.waiting: "OrderedDict[str, pb.StreamEvent]" = OrderedDict()  # the newest event per symbol (or the newest list)
         self.error: Optional[ApiException] = None
         self.ended = self.stopped = False
+        self.arrived = 0
+        self.given = time.monotonic()
+        self.loop_ran = True  # since the last event was handed out
         self.loop: Optional[asyncio.AbstractEventLoop] = None
         self.task: Optional[asyncio.Task] = None
         self.news: Optional[asyncio.Event] = None
@@ -37,6 +41,9 @@ class _Feed:
             self.task = loop.create_task(self._run())
         elif self.loop is not loop:
             raise ApiException("WRONG_EVENT_LOOP", "this stream belongs to another event loop", grpc.StatusCode.FAILED_PRECONDITION)
+
+    def mark(self) -> None:
+        self.loop_ran = True
 
     def stop(self) -> None:
         """From any thread, task or signal handler."""
@@ -100,8 +107,11 @@ class _Feed:
                     raise lost from error
             finally:
                 self.leave(call)
-                if reading is not None and not reading.cancel() and not reading.cancelled():
-                    reading.exception()  # seen: no "never retrieved" warning
+                if reading is not None:
+                    # The call is cancelled, so this is quick. Without it gRPC would deliver its last event to a loop that may be closed by then.
+                    await asyncio.wait((reading,), timeout=1.0)
+                    if not reading.cancel() and not reading.cancelled():
+                        reading.exception()  # seen: no "never retrieved" warning
                 reading = call = None
             if self.closed():
                 raise account_closed()
@@ -115,7 +125,8 @@ class _Feed:
 
     def _deliver(self, event: pb.StreamEvent) -> None:
         key = event.quote.symbol_id if event.HasField("quote") else ""
-        self.waiting[key] = event  # an older one that nobody took is replaced
+        self.waiting[key] = event  # an older one that nobody took is replaced, and keeps its place
+        self.arrived += 1
         assert self.news is not None
         self.news.set()
 
@@ -143,12 +154,16 @@ class EventStream:
         if feed.stopped:
             raise StopAsyncIteration
         feed.start()
-        assert feed.news is not None
+        assert feed.news is not None and feed.loop is not None
         try:
+            if not feed.loop_ran and time.monotonic() - feed.given > 0.05:
+                await self._catch_up()
             while True:
                 if feed.stopped:
                     raise StopAsyncIteration
                 if feed.waiting:
+                    feed.given, feed.loop_ran = time.monotonic(), False
+                    feed.loop.call_later(0.01, feed.mark)
                     return feed.waiting.popitem(last=False)[1]
                 if feed.ended:
                     if feed.error is not None:
@@ -159,6 +174,15 @@ class EventStream:
         except asyncio.CancelledError:
             feed.stop()
             raise
+
+    async def _catch_up(self) -> None:
+        """The caller blocked the event loop (time.sleep, a long calculation). What has arrived meanwhile is read first."""
+        feed, until = self._feed, time.monotonic() + 0.25
+        while time.monotonic() < until and not (feed.ended or feed.stopped):
+            before = feed.arrived
+            await asyncio.sleep(0.03)
+            if feed.arrived == before:
+                return
 
     def stop(self) -> None:
         """Ends the stream from any thread, task or signal handler. The loop that reads it ends quietly."""

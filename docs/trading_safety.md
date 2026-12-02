@@ -13,7 +13,7 @@ if result.command.state in (pb.REJECTED, pb.EXPIRED_BEFORE_DISPATCH):
     print("refused:", result.command.error_code)
 elif result.position is None:
     print("WARNING: no position was found, but one may be open. Check your account.")
-elif not result.is_new:
+elif not result.is_new or result.filled is None:
     print("WARNING: the order changed an older position. Do not close or protect all of it.")
 else:
     print("filled", result.filled)                            # may be less than 1000
@@ -34,7 +34,7 @@ Some accounts have one position per symbol. An order then adds to it, reduces it
 | `is_new` | True: the order opened the position. False: it existed before |
 | `filled` | units this order added. None when nobody can tell: the order went against an older position, or somebody else traded at the same time |
 
-`close(position_id)` closes all of a position, also the units that were there before. Close `result.filled` units instead, and do not change the stop of an older position.
+`close(position_id)` closes all of a position, also the units that were there before. `close(position_id, None)` is refused, so an unknown `filled` never closes everything. Close `result.filled` units instead, and do not change the stop of an older position.
 
 ## Stopping your program
 
@@ -50,7 +50,7 @@ while True:
         ...
 ```
 
-If it is swallowed all the same, `order_send` refuses to open anything more in that task (Python 3.11 and newer): it raises `CancelledError`. Closing is still possible.
+If it is swallowed all the same, `order_send` refuses to open anything more in that task: it raises `CancelledError`. Closing is still possible.
 
 ## Command states
 

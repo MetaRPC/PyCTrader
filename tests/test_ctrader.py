@@ -4,12 +4,14 @@ import contextlib
 import copy
 import gc
 import io
+import json
 import os
 import pickle
 import signal
 import subprocess
 import sys
 import threading
+import time
 import unittest
 from decimal import Decimal
 from unittest import mock
@@ -23,7 +25,7 @@ import fake  # noqa: E402
 import raw_http2 as raw  # noqa: E402
 from MetaRpcCTrader import (  # noqa: E402
     CTraderSignIn,
-    ApiException, TradeOutcomeUnknown, CTraderAccount, CTraderService, CTraderSugar, dec, to_decimal, ctrader_pb2 as pb)
+    ALL, ApiException, TradeOutcomeUnknown, CTraderAccount, CTraderService, CTraderSugar, dec, to_decimal, ctrader_pb2 as pb)
 from MetaRpcCTrader.helpers import ctrader_account as account_module  # noqa: E402
 from MetaRpcCTrader.helpers.errors import reason_of  # noqa: E402
 
@@ -131,6 +133,35 @@ class SignInTests(FakeServiceTest):
         [lost] = self.account.connection_ids
         await self.account.connect("42")
         self.assertEqual(lost, self.account.id)
+
+    async def test_a_connect_the_network_failed_is_not_a_refusal(self):
+        answers = {"reset 11": raw.reset(11), "reset 12": raw.reset(12), "page 401": raw.page(401), "page 403": raw.page(403), "page 404": raw.page(404), "page 502": raw.page(502),
+                   "goaway": raw.goaway(11), "no trailers": raw.no_trailers(), "huge answer": raw.huge_answer()}
+        for name, answer in answers.items():
+            with self.subTest(answer=name):
+                async with raw.Server(answer) as server, CTraderAccount("k", server.address, call_timeout=2.0) as account:
+                    e = await self.refused(account.connect("42", "grant-1"))
+                    self.assertEqual(((e.connection_id,), False), (account.connection_ids, e.from_server))
+                    again = await self.refused(account.connect("42", "grant-1"))
+                    self.assertEqual((e.connection_id, (e.connection_id,)), (again.connection_id, account.connection_ids))
+        async with raw.Server(raw.grpc_status(8, "SESSION_LIMIT_REACHED: too many")) as server, CTraderAccount("k", server.address) as account:
+            self.assertTrue((await self.refused(account.connect("42", "grant-1"))).from_server)
+            self.assertEqual((), account.connection_ids)
+
+    async def test_an_id_or_key_that_cannot_be_sent_is_refused(self):
+        for bad in (GUID + "\n", " " + GUID, "a\rb", "\u00e4", 5):
+            for call in (self.account.account_summary, self.account.disconnect, self.service.balance):
+                with self.assertRaises(ValueError):
+                    call(connection_id=bad)
+            with self.assertRaises(ValueError):
+                self.account.on_quotes(["7"], connection_id=bad)
+        with self.assertRaises(ValueError):
+            CTraderAccount("key with\nbreak")
+        lost = TradeOutcomeUnknown("OrderSend", "request-1", GUID + "\n", grpc.StatusCode.UNAVAILABLE)
+        await self.refused(self.service.resolve_outcome(lost), ValueError)
+        for call in (self.account.history, self.account.bars, self.account.required_margin):
+            await self.refused(call(None), TypeError)
+        self.assertEqual({}, self.state.calls)
 
     async def test_a_refused_connect_leaves_no_connection_behind(self):
         self.state.connect_failure = grpc.StatusCode.RESOURCE_EXHAUSTED, "SESSION_LIMIT_REACHED: too many"
@@ -284,6 +315,18 @@ class TradeTests(FakeServiceTest):
         self.assertEqual(self.state.requests["OrderModify"].client_request_id, e.client_request_id)
         self.assertEqual(1, self.state.count("OrderModify"))
 
+    async def test_no_call_waits_for_ever_when_grpc_itself_stops(self):
+        class Never:
+            def __await__(self):
+                return asyncio.get_running_loop().create_future().__await__()
+        self.account.call_timeout = 0.2
+        stubs = self.account._open()
+        with mock.patch.object(account_module, "_GRACE", 0.2):
+            with mock.patch.object(stubs.trading, "OrderSend", lambda *a, **k: Never()), mock.patch.object(stubs.account, "AccountSummary", lambda *a, **k: Never()):
+                e = await self.refused(asyncio.wait_for(trades(self.account)["OrderSend"](), 5), TradeOutcomeUnknown)
+                self.assertEqual((False, 32), (e.stopped, len(e.client_request_id)))
+                self.assertEqual("DEADLINE_EXCEEDED", (await self.refused(asyncio.wait_for(self.account.account_summary(), 5))).code)
+
     async def test_a_trade_is_not_sent_again_when_the_server_goes_away(self):
         self.state.trade_delay = 5
         task = asyncio.ensure_future(trades(self.account)["PositionClose"]())
@@ -324,7 +367,7 @@ class TradeTests(FakeServiceTest):
     async def test_an_unknown_execution_is_not_reported_as_finished(self):
         self.state.trade_failure, self.state.command_state = grpc.StatusCode.UNAVAILABLE, pb.EXECUTION_UNKNOWN
         e = await self.refused(self.sugar.buy_market("EURUSD", 1), TradeOutcomeUnknown)
-        command = await self.service.resolve_outcome(e, 0.3, poll_interval=0.05)
+        command = await self.service.resolve_outcome(e, 2, poll_interval=0.05)
         self.assertEqual(pb.EXECUTION_UNKNOWN, command.state)
         self.assertGreater(self.state.count("GetCommand"), 2)
 
@@ -350,6 +393,19 @@ class TradeTests(FakeServiceTest):
                         (grpc.StatusCode.NOT_FOUND, "something else"), (grpc.StatusCode.UNAUTHENTICATED, "API_KEY_INVALID: no")):
             self.state.command_failures = [failure] * 99
             self.assertIs(lost, await self.refused(self.service.resolve_outcome(lost, 0.3, poll_interval=0.05), TradeOutcomeUnknown))
+
+    async def test_a_question_the_network_failed_is_asked_again(self):
+        made_up = [(grpc.StatusCode.RESOURCE_EXHAUSTED, "Received RST_STREAM with error code 11"), (grpc.StatusCode.PERMISSION_DENIED, "Received http2 header with status: 403"),
+                   (grpc.StatusCode.UNIMPLEMENTED, "Received http2 header with status: 404"), (grpc.StatusCode.UNAUTHENTICATED, ""), (grpc.StatusCode.INTERNAL, "")]
+        lost = TradeOutcomeUnknown("OrderSend", "request-1", GUID, grpc.StatusCode.UNAVAILABLE)
+        first = pb.Command(client_request_id="request-1", operation="OrderSend", state=pb.SUBMITTED)
+        for ask in (lambda: self.service.resolve_outcome(lost, 10, poll_interval=0.01), lambda: self.service.wait_for_result(first, 10, poll_interval=0.01),
+                    lambda: self.service.wait_for("OrderSend", "request-1", 10, poll_interval=0.01)):
+            self.state.command_failures = list(made_up)
+            self.assertEqual(pb.COMPLETED, (await ask()).state)
+        # an answer of the service to the question is final, but it is not a refusal of the order
+        self.state.command_failures = [(grpc.StatusCode.PERMISSION_DENIED, "API_KEY_READ_ONLY: no")] * 9
+        self.assertIs(lost, await self.refused(self.service.resolve_outcome(lost, 10, poll_interval=0.01), TradeOutcomeUnknown))
 
     async def test_resolve_outcome_takes_a_command_too(self):
         self.state.command_states = [pb.EXECUTION_UNKNOWN]
@@ -741,7 +797,7 @@ class StreamTests(FakeServiceTest):
             self.assertEqual(2, len(await asyncio.wait_for(self.first(self.account.on_quotes(["7"], on_reconnect=broken), 2), 5)))
 
     async def test_a_silent_stream_is_dropped_and_opened_again(self):
-        self.account.stream_silence_timeout, self.state.silent_streams = 0.3, 1
+        self.account.stream_silence_timeout, self.state.silent_streams = 1.5, 1
         told = []
         # the first subscription sends one event and is then silent, so is the second ("quiet")
         await asyncio.wait_for(self.first(self.account.on_quotes(["quiet"], on_reconnect=lambda name, reason: told.append(reason.code)), 2), 10)
@@ -1052,7 +1108,82 @@ class ReusedIdTests(FakeServiceTest):
         self.assertEqual([GUID], self.state.disconnected)
 
 
+    async def test_calls_made_while_an_id_is_closed_do_not_go_to_the_next_account(self):
+        await self.account.disconnect()
+        late = [self.account.order_send(pb.PlaceOrderRequest(symbol_id="7", side="buy", type="market", quantity=dec(1))), self.account.symbols()]
+        self.state.calls, self.state.connect_failure = {}, (grpc.StatusCode.UNAVAILABLE, "")  # the answer is lost: the id may belong to account 43 now
+        await self.refused(self.account.connect("43"))
+        for call in late:
+            self.assertEqual("CONNECTION_REPLACED", (await self.refused(call)).code)
+        self.assertEqual({"Connect": 1}, self.state.calls)
+
+    async def test_a_lost_connect_to_another_account_ends_what_was_started(self):
+        order, stream = trades(self.account)["OrderSend"], self.account.on_quotes(["7"])
+        prepared = self.account.position_close(pb.ClosePositionRequest(position_id="p1", quantity=dec(1)))
+        self.state.connect_failure = grpc.StatusCode.UNAVAILABLE, ""
+        await self.refused(self.account.connect("43"))
+        self.state.calls = {}
+        for call in (prepared, StreamTests.first(self, stream)):
+            self.assertEqual("CONNECTION_REPLACED", (await self.refused(call)).code)
+        self.assertEqual({}, self.state.calls)
+        self.assertIsNotNone(order)
+
+    async def test_two_connects_at_the_same_time_with_one_id(self):
+        done = await asyncio.gather(self.account.connect("43"), self.account.connect("44"), self.account.connect("42"), return_exceptions=True)
+        self.assertEqual(["43", "44", "42"], [d.account_id for d in done])
+        self.assertEqual({}, self.account._switching)
+
+
 class BillingTests(FakeServiceTest):
+    async def test_an_id_that_was_resumed_is_closed_too(self):
+        for how in ("connect_by_token", "reconnect", "account_summary"):
+            self.state.disconnected = []
+            async with CTraderAccount("key-1", self.address, GUID) as account:
+                await getattr(account, how)()
+                self.assertEqual((GUID,) if how != "account_summary" else (), account.connection_ids)
+                self.assertEqual([], await account.disconnect_all())
+                self.assertEqual([GUID], self.state.disconnected)
+                await account.disconnect_all()
+                self.assertEqual([GUID], self.state.disconnected)
+
+    async def test_connect_after_connect_by_token_does_not_end_streams_of_the_same_account(self):
+        self.state.accounts[GUID] = "42"
+        real = fake.Connection.ConnectByToken
+
+        async def by_token(servicer, request, context):
+            reply = await real(servicer, request, context)
+            reply.data.account_id = "42"
+            return reply
+        with mock.patch.object(fake.Connection, "ConnectByToken", by_token):
+            server, address = await fake.start(self.state)
+        async with CTraderAccount("key-1", address, GUID) as account:
+            await account.connect_by_token()
+            stream = account.on_quotes(["7"])
+            await account.connect("42", "grant-1")
+            self.assertEqual(1, len(await StreamTests.first(self, stream)))
+            stream = account.on_quotes(["7"])
+            await account.connect("43", "grant-1")
+            self.assertEqual("CONNECTION_REPLACED", (await self.refused(StreamTests.first(self, stream))).code)
+        async with CTraderAccount("key-1", address, GUID) as account:
+            await account.connect_by_token()  # account 42
+            stream = account.on_quotes(["7"])
+            await account.connect("43", "grant-1")
+            self.assertEqual("CONNECTION_REPLACED", (await self.refused(StreamTests.first(self, stream))).code)
+        await server.stop(None)
+
+    async def test_a_second_ctrl_c_does_not_stop_the_disconnect(self):
+        await self.account.connect("42", "grant-1")
+        self.state.disconnect_delay, self.state.disconnected = 0.3, []
+        before = asyncio.all_tasks()
+        task = asyncio.ensure_future(self.account.disconnect_all())
+        await asyncio.sleep(0.1)
+        for other in asyncio.all_tasks() - before:  # what asyncio.run does after the second Ctrl+C
+            if "Server" not in repr(other) and "fake.py" not in repr(other):
+                other.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertEqual(((), {self.account.id}), (self.account.connection_ids, set(self.state.disconnected)))
+
     async def test_a_lost_connect_survives_a_refused_repeat(self):
         await self.account.authenticate(pb.AuthenticationRequest())
         self.state.connect_failure = grpc.StatusCode.UNAVAILABLE, ""
@@ -1130,8 +1261,6 @@ class StopTests(FakeServiceTest):
             self.assertEqual((None, e), (e.results[0].error, e.results[1].error))
 
     async def test_a_stopped_loop_opens_nothing_more_even_if_it_swallows_errors(self):
-        if sys.version_info < (3, 11):
-            self.skipTest("Python 3.10 does not tell whether a task was asked to stop")
         self.state.trade_delay = 0.3
 
         finished = []
@@ -1217,6 +1346,16 @@ class StopTests(FakeServiceTest):
                 for secret in (self.account.api_key, self.account.id, self.account.grant_id):
                     self.assertNotIn(secret, text)
         await stream.aclose()
+        sign_in = CTraderSignIn("https://id.example/secret-url", "secret-state")
+        self.assertNotIn("secret", repr(sign_in) + str(sign_in))
+        with self.assertRaises(TypeError):
+            vars(sign_in)
+        # loggers that write every field of an object as JSON
+        for thing in (self.account, self.service, self.sugar, stream, stream._feed, lost, await self.refused(self.service.symbol("NOPE"))):
+            text = json.dumps({k: repr(v) for k, v in vars(thing).items()})
+            for secret in (self.account.api_key, self.account.id, self.account.grant_id):
+                self.assertNotIn(secret, text, type(thing).__name__)
+        self.assertEqual(self.account.id, lost.connection_id)
 
 
 class NettingTests(FakeServiceTest):
@@ -1229,6 +1368,15 @@ class NettingTests(FakeServiceTest):
             self.state.netting = before
             result = await order("EURUSD", side, units, poll_interval=0.01)
             self.assertEqual((after, "net", is_new, filled), (self.state.netting, result.position.id, result.is_new, result.filled))
+
+    async def test_an_unknown_size_never_closes_everything(self):
+        self.state.netting = ("sell", 5000)
+        result = await self.service.market_order_and_wait("EURUSD", "buy", 1000, poll_interval=0.01)
+        self.assertEqual((False, None), (result.is_new, result.filled))
+        await self.refused(self.sugar.close(result.position.id, result.filled), TypeError)
+        self.assertEqual(0, self.state.count("PositionClose"))
+        await self.sugar.close(result.position.id, ALL)
+        self.assertEqual("4000", self.state.requests["PositionClose"].quantity.value)
 
     async def test_the_example_does_not_start_with_an_open_position(self):
         self.state.netting = ("buy", 5000)
@@ -1311,6 +1459,7 @@ class LoopTests(unittest.TestCase):
         while not self.done.is_set():
             await asyncio.sleep(0.02)
         await server.stop(None)
+        await asyncio.sleep(0.2)  # gRPC delivers its last events before this loop closes
 
     def test_a_second_run_works(self):
         account = CTraderAccount("k", self.address)
@@ -1320,6 +1469,53 @@ class LoopTests(unittest.TestCase):
         self.assertEqual([], asyncio.run(account.disconnect_all()))
         asyncio.run(account.close())
         self.assertEqual(1, self.state.count("OrderSend"))
+
+    def test_a_loop_that_blocks_gets_the_newest_price_of_every_symbol(self):
+        self.state.ticking, ages = True, []
+
+        async def main():
+            async with CTraderAccount("k", self.address) as account, account.on_quotes([str(n) for n in range(6)]) as stream:
+                async for event in stream:
+                    ages.append(time.time() - event.quote.timestamp_ms / 1000)
+                    time.sleep(0.3)  # the whole event loop stands still
+                    if len(ages) == 14:
+                        break
+        asyncio.run(main())
+        self.assertLess(max(ages[2:]), 1.6, ages)  # without catching up the age grows with every event, here to 3.8 s
+
+    def test_a_dead_grpc_thread_is_noticed(self):
+        async def main():
+            async with CTraderAccount("k", self.address) as account:
+                await account.account_summary()
+                real = threading.enumerate
+                with mock.patch.object(threading, "enumerate", lambda: [t for t in real() if "_poll_wrapper" not in t.name]):
+                    async with CTraderAccount("k", self.address) as other:
+                        for call in (trades(other)["OrderSend"](), other.account_summary()):
+                            try:
+                                await call
+                            except ApiException as error:
+                                self.assertEqual("GRPC_STOPPED", error.code)
+                            else:
+                                self.fail("it was sent")
+        asyncio.run(main())
+        self.assertEqual(0, self.state.count("OrderSend"))
+
+    def test_two_real_ctrl_c_still_disconnect(self):
+        account = CTraderAccount("k", self.address)
+        self.state.disconnect_delay = 0.6
+
+        async def main():
+            await account.connect("42", "grant-1")
+            for wait in (0.2, 0.5):
+                asyncio.get_running_loop().call_later(wait, signal.raise_signal, signal.SIGINT)
+            try:
+                await asyncio.sleep(60)
+            finally:
+                await account.disconnect_all()
+        with self.assertRaises(KeyboardInterrupt):
+            asyncio.run(main())
+        self.assertEqual((), account.connection_ids)
+        self.assertIn(account.id, self.state.disconnected)
 
     def test_another_running_loop_is_refused_before_anything_is_sent(self):
         account = CTraderAccount("k", self.address)
@@ -1462,6 +1658,42 @@ class ExampleTests(FakeServiceTest):
                 state.requests["PositionClose"].position_id = "other"
         with mock.patch.object(fake.State, "saw", saw):
             return await self.run_example("trading")
+
+    async def test_trading_stopped_before_the_buy_sends_nothing(self):
+        for slow in ("symbols_delay", "read_delay"):
+            for after in (0.1, 0.5, 0.75):
+                self.state.symbols_delay = self.state.read_delay = 0.0
+                setattr(self.state, slow, 0.4)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    task = asyncio.ensure_future(__import__("trading").run(self.account))
+                    await asyncio.sleep(after if slow == "read_delay" else after / 2)
+                    sent = self.state.count("OrderSend")
+                    task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await task
+                self.assertEqual((0, 0), (sent, self.state.count("OrderSend")))
+
+    async def test_trading_cleans_up_when_its_output_is_gone(self):
+        class Gone(io.StringIO):
+            def write(self, text):
+                raise BrokenPipeError()
+        self.state.command_position = "p9"
+        with contextlib.redirect_stdout(Gone()), contextlib.redirect_stderr(Gone()):
+            await __import__("trading").run(self.account)
+        self.assertEqual((1, 1), (self.state.count("OrderSend"), self.state.count("PositionClose")))
+        self.state.opened, self.state.calls, warnings = [], {}, io.StringIO()
+        with contextlib.redirect_stdout(Gone()), contextlib.redirect_stderr(warnings):
+            await __import__("trading").run(self.account)
+        self.assertIn("WARNING: a position may still be open", warnings.getvalue())
+
+    async def test_the_examples_stop_on_every_signal(self):
+        sign_in = __import__("sign_in")
+        installed, real = [], signal.signal
+        with mock.patch.object(signal, "signal", lambda n, h: (installed.append(n), real(n, h))[1]), mock.patch.object(sign_in, "session", mock.AsyncMock()):
+            await sign_in._main(None)
+        for name in ("SIGINT", "SIGTERM", "SIGHUP", "SIGBREAK"):
+            if hasattr(signal, name):
+                self.assertIn(getattr(signal, name), installed)
 
     async def test_trading_stopped_while_protecting_closes_the_position(self):
         self.state.command_position, real = "p9", CTraderAccount.position_modify

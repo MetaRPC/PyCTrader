@@ -7,7 +7,9 @@ sugar = CTraderSugar(account)
 result = await sugar.buy_market_and_wait("EURUSD", 1000)
 if result.position is None:
     print("No position found. One may be open: check your account.")
-elif result.is_new:
+elif not result.is_new or result.filled is None:
+    print("The order changed an older position. Check your account.")
+else:
     await sugar.protect(result.position.id, stop_loss=Decimal("1.05"))
     await sugar.close(result.position.id, result.filled)
 ```

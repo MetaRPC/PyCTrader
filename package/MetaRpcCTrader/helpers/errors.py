@@ -39,6 +39,8 @@ class ApiException(Exception):
     ``connection_id``: the connection the call was made on. Keep it private.
     """
 
+    __slots__ = ("connection_id", "from_server")  # not in vars(): loggers that write all fields must not show the connection id
+
     def __init__(self, code: str, message: str, status_code: grpc.StatusCode, *, client_request_id: str = "", connection_id: str = "",
                  http_status: int = 0):
         super().__init__(message or code)
@@ -47,6 +49,8 @@ class ApiException(Exception):
         self.status_code = status_code
         self.client_request_id = client_request_id
         self.connection_id = connection_id
+        #: False when the gRPC library made up the status (a reset, a proxy page): then it says nothing about the request.
+        self.from_server = True
         #: The HTTP status, for the browser sign-in calls only.
         self.http_status = http_status
 
@@ -55,13 +59,15 @@ class ApiException(Exception):
         fields = dict(self.__dict__)
         if fields.get("cause") is not None:
             fields["cause"] = RuntimeError(repr(fields["cause"]))
-        return _rebuild, (type(self), self.args, fields)
+        return _rebuild, (type(self), self.args, fields, self.connection_id, self.from_server)
 
     @classmethod
     def from_rpc(cls, error: grpc.aio.AioRpcError, client_request_id: str = "", connection_id: str = "") -> "ApiException":
         """Turns a gRPC error into an ApiException."""
         detail = error.details() or ""
-        return cls(reason_of(detail) or error.code().name, detail, error.code(), client_request_id=client_request_id, connection_id=connection_id)
+        made = cls(reason_of(detail) or error.code().name, detail, error.code(), client_request_id=client_request_id, connection_id=connection_id)
+        made.from_server = is_refusal(error)
+        return made
 
 
 class TradeOutcomeUnknown(ApiException):
@@ -87,9 +93,10 @@ class TradeOutcomeUnknown(ApiException):
         self.results: List[Any] = []
 
 
-def _rebuild(kind: type, args: Tuple[Any, ...], fields: Dict[str, Any]) -> BaseException:
+def _rebuild(kind: type, args: Tuple[Any, ...], fields: Dict[str, Any], connection_id: str, from_server: bool) -> BaseException:
     error = kind.__new__(kind, *args)
     error.__dict__.update(fields)
+    error.connection_id, error.from_server = connection_id, from_server
     return error
 
 

@@ -2,6 +2,7 @@
 import asyncio
 import os
 import sys
+import time
 
 import grpc
 
@@ -55,6 +56,7 @@ class State:
         self.disconnect_failures = {} # connection id -> (status, detail)
         self.disconnect_delay = 0.0
         self.burst = 0
+        self.ticking = False          # endless prices with the time they were made
 
     def count(self, method):
         return self.calls.get(method, 0)
@@ -108,9 +110,10 @@ class Connection(rpc.ConnectionServicer):
 
     async def Disconnect(self, request, context):
         await self.state.saw("Disconnect", request, context)
-        self.state.disconnected = getattr(self.state, "disconnected", []) + [self.state.metadata["Disconnect"].get("id")]
+        asked = {k: v for k, v in context.invocation_metadata()}.get("id")
+        self.state.disconnected = getattr(self.state, "disconnected", []) + [asked]
         await asyncio.sleep(self.state.disconnect_delay)
-        failure = self.state.disconnect_failures.get(self.state.metadata["Disconnect"].get("id"))
+        failure = self.state.disconnect_failures.get(asked)
         if failure:
             await context.abort(*failure)
         return pb.Empty()
@@ -256,6 +259,10 @@ class Streams(rpc.SubscriptionServiceServicer):
         if self.state.stream_failures:
             await context.abort(*self.state.stream_failures.pop(0))
         yield pb.StreamEvent(sequence=1, kind="quote", quote=pb.Quote(symbol_id=request.symbol_ids[0]))
+        while self.state.ticking:
+            for symbol in request.symbol_ids:
+                yield pb.StreamEvent(sequence=1, kind="quote", quote=pb.Quote(symbol_id=symbol, timestamp_ms=int(time.time() * 1000)))
+            await asyncio.sleep(0.02)
         for n in range(self.state.burst):
             for symbol in request.symbol_ids:
                 yield pb.StreamEvent(sequence=n + 2, kind="quote", quote=pb.Quote(symbol_id=symbol, timestamp_ms=n))

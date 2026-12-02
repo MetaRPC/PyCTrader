@@ -5,6 +5,7 @@ It needs an account without an open EURUSD position: on an account that nets pos
 import asyncio
 from decimal import Decimal
 
+from sign_in import main, say
 from MetaRpcCTrader import ApiException, TradeOutcomeUnknown, CTraderService, CTraderSugar, to_decimal, ctrader_pb2 as pb
 
 SYMBOL = "EURUSD"
@@ -29,7 +30,7 @@ async def run(account):
     sugar = CTraderSugar(service)
     symbol = await service.symbol(SYMBOL)
     if await service.positions(SYMBOL):
-        print(f"There is an open {SYMBOL} position already. Close it first, or use another demo account. Nothing was sent.")
+        say(f"There is an open {SYMBOL} position already. Close it first, or use another demo account. Nothing was sent.")
         return
     opened = Opened()
     try:
@@ -47,28 +48,28 @@ async def trade(service, sugar, symbol, opened):
     except TradeOutcomeUnknown as lost:
         opened.maybe, opened.lost = True, lost
         raise
-    print(f"buy: {name(result.command)} {result.command.error_code}")
-    if result.command.state in (pb.REJECTED, pb.EXPIRED_BEFORE_DISPATCH):
+    opened.maybe = result.command.state not in (pb.REJECTED, pb.EXPIRED_BEFORE_DISPATCH)  # before anything else can fail
+    say(f"buy: {name(result.command)} {result.command.error_code}")
+    if not opened.maybe:
         return  # refused, nothing was opened
-    opened.maybe = True
     if result.position is None:
         return
     position = result.position
     opened.position_id, opened.units = position.id, result.filled
-    print(f"position {position.id}: {to_decimal(position.quantity)} units, {result.filled} of them from this order (wanted {units})")
+    say(f"position {position.id}: {to_decimal(position.quantity)} units, {result.filled} of them from this order (wanted {units})")
     if not result.is_new or result.filled is None:
-        print("This order changed a position that was there before. Its stop loss is not touched.")
+        say("This order changed a position that was there before. Its stop loss is not touched.")
         return
 
     price = to_decimal(position.price)
     if price is not None:
         stop = (price * Decimal("0.99")).quantize(Decimal(1).scaleb(-symbol.digits))
         try:
-            print(f"stop loss at {stop}: {name(await service.wait_for_result(await sugar.protect(position.id, stop_loss=stop)))}")
+            say(f"stop loss at {stop}: {name(await service.wait_for_result(await sugar.protect(position.id, stop_loss=stop)))}")
         except ApiException as error:
             if getattr(error, "stopped", False):
                 raise  # Ctrl+C
-            print(f"stop loss: {error.code}. Closing the position.")
+            say(f"stop loss: {error.code}. Closing the position.")
     await close(service, sugar, opened)
 
 
@@ -77,11 +78,11 @@ async def close(service, sugar, opened):
     opened.close_sent = True
     try:
         closed = await service.wait_for_result(await sugar.close(opened.position_id, opened.units))
-        print(f"close: {name(closed)} {closed.error_code}")
+        say(f"close: {name(closed)} {closed.error_code}")
     except ApiException as error:
         if getattr(error, "stopped", False):
             raise  # Ctrl+C
-        print(f"close: {error.code}")  # its outcome may be unknown: it is not sent again
+        say(f"close: {error.code}")  # its outcome may be unknown: it is not sent again
     await look(service, opened)
 
 
@@ -91,10 +92,10 @@ async def look(service, opened):
         try:
             if not any(p.id == opened.position_id for p in await service.positions()):
                 opened.maybe = False
-                print("the position is closed")
+                say("the position is closed")
                 return
         except ApiException as error:
-            print(f"reading the positions: {error.code}")
+            say(f"reading the positions: {error.code}")
         await asyncio.sleep(1)
 
 
@@ -102,19 +103,19 @@ async def clean_up(service, sugar, opened):
     try:
         await asyncio.wait_for(try_to_close(service, sugar, opened), 30)
     except (ApiException, ValueError, asyncio.TimeoutError) as error:
-        print(f"clean-up: {getattr(error, 'code', type(error).__name__)}")
+        say(f"clean-up: {getattr(error, 'code', type(error).__name__)}")
     finally:
         if opened.maybe:
             which = f"position {opened.position_id}" if opened.position_id else "a position"
-            print(f"WARNING: {which} may still be open. Check your account.", flush=True)
+            say(f"WARNING: {which} may still be open. Check your account.")
 
 
 async def try_to_close(service, sugar, opened):
     if opened.lost is not None and not opened.position_id:
         # The answer was lost. Ask what happened. Never send the order again blindly.
-        print(f"the answer of the buy was lost, request id {opened.lost.client_request_id}")
+        say(f"the answer of the buy was lost, request id {opened.lost.client_request_id}")
         found = await service.resolve_outcome(opened.lost, 15)
-        print("outcome: " + (name(found) if found else "no record"))
+        say("outcome: " + (name(found) if found else "no record"))
         if found is not None and found.state in (pb.REJECTED, pb.EXPIRED_BEFORE_DISPATCH):
             opened.maybe = False
             return
@@ -128,5 +129,4 @@ async def try_to_close(service, sugar, opened):
 
 
 if __name__ == "__main__":
-    from sign_in import main
     main(run)

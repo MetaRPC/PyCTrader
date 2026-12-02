@@ -12,6 +12,15 @@ from .ctrader_account import CTraderAccount, _on_connection, _request_id
 from .ctrader_service import TradeResult, CTraderService
 
 
+class _All:
+    def __repr__(self) -> str:
+        return "ALL"
+
+
+#: ``close(position_id, ALL)`` closes all of a position. ``None`` is refused: an unknown size must never mean "everything".
+ALL = _All()
+
+
 class CloseResult(NamedTuple):
     """What ``close_all`` did with one position.
 
@@ -110,13 +119,15 @@ class CTraderSugar:
         return await self.service.account.position_modify(request, connection_id=connection_id)
 
     @_on_connection
-    async def close(self, position_id: str, units: Optional[Number] = None, *, connection_id: str = "") -> TradeCommand:
+    async def close(self, position_id: str, units: Union[Number, _All] = ALL, *, connection_id: str = "") -> TradeCommand:
         """Closes a position, or part of it. Without ``units`` it first reads the size of the position and then closes all of it.
+
+        ``units=None`` is refused: the ``filled`` of a result can be None ("nobody can tell"), and that must not close everything.
 
         COMPLETED means "processing finished": read the positions to see whether the position is really gone.
         """
         need_id(position_id, "position_id")
-        if units is not None:
+        if not isinstance(units, _All):
             request = pb.ClosePositionRequest(position_id=position_id, quantity=positive(units, "units"))
             return await self.service.account.position_close(request, connection_id=connection_id)
         for position in await self.service.positions(connection_id=connection_id):

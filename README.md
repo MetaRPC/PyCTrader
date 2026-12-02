@@ -75,9 +75,9 @@ They read `MRPC_API_KEY` and
 `CTRADER_ACCESS_TOKEN`. Without the token they use your browser.
 They show your accounts, let you choose a demo account and always disconnect.
 
-**Ctrl+C.** `asyncio.run` turns Ctrl+C into a cancel, and your `finally` blocks run. The examples do the same for SIGTERM.
+**Ctrl+C.** `asyncio.run` turns Ctrl+C into a cancel, and your `finally` blocks run. The examples do the same for SIGTERM and SIGHUP (a closed terminal).
 No new order is sent after that, the trading example tries once to close what it opened, the connection is closed, and you get a warning if a position
-or a connection may still be open. Python does not run `finally` blocks when the process is killed (SIGKILL, task manager), and by default not on SIGTERM:
+or a connection may still be open. Python does not run `finally` blocks when the process is killed (SIGKILL, task manager), and by default not on SIGTERM and SIGHUP:
 copy the signal handling of [sign_in.py](examples/sign_in.py) into a program that runs as a service.
 
 ## Three layers
